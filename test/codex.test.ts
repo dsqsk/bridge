@@ -1,0 +1,820 @@
+import test, { type TestContext } from 'node:test'
+import assert from 'node:assert/strict'
+import { chmod, copyFile, mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { dirname, join } from 'node:path'
+import { setTimeout as sleep } from 'node:timers/promises'
+import { createManifest, type Manifest } from '../src/artifacts.ts'
+import type { Work } from '../src/core/executor.ts'
+import { CodexReviewer, LIMITS, REASONS, environment, type BillingStatus, type Client, type CodexOptions, type CommandObservation } from '../src/codex.ts'
+import { Runtime } from '../src/runtime.ts'
+import { accountKey, confirmedReviewer, quotaBilling, type Confirmation } from '../src/codex-billing.ts'
+
+const FIXTURE = join(import.meta.dirname, 'fixtures', 'fake-codex.cjs')
+const NOW = Date.parse('2026-12-14T12:00:00Z')
+const BILLING_OK: BillingStatus = { kind: 'no-extra-charges', version: '0.163.0', checkedAt: '2026-12-14T08:00:00Z' }
+const PASS = { verdict: 'pass', findings: [{ path: 'src/a.ts', line: 2, note: '空表导出包含表头' }] }
+
+interface Fixture {
+  readonly root: string
+  readonly workspace: string
+  readonly bin: string
+  readonly launcher: string
+  readonly scratch: string
+  readonly manifest: Manifest
+  scenario(value: object): Promise<void>
+  calls(): Promise<Array<Record<string, any>>>
+  probes(): Promise<string[]>
+  ran(): Promise<string[]>
+  sandbox(): Promise<Array<Record<string, any>>>
+  reviewer(overrides?: Partial<CodexOptions>): CodexReviewer
+  work(overrides?: Partial<{ snapshot: string, kind: 'code' | 'design' }>): Work
+}
+
+async function setup(t: TestContext, files: Record<string, string> = {}): Promise<Fixture> {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'bridge-b06-')))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const workspace = join(root, 'ws')
+  const bin = join(root, 'bin')
+  const scratch = join(root, 'scratch')
+  const all = { 'src/a.ts': 'export const header = true\nexport const rows = []\n', 'README.md': '# demo\n', ...files }
+  for (const [path, body] of Object.entries(all)) {
+    await mkdir(dirname(join(workspace, path)), { recursive: true })
+    await writeFile(join(workspace, path), body)
+  }
+  await mkdir(bin)
+  await mkdir(scratch)
+  // Mirrors the npm layout: a launcher link pointing at the script.
+  await copyFile(FIXTURE, join(bin, 'codex.js'))
+  await chmod(join(bin, 'codex.js'), 0o755)
+  await symlink(join(bin, 'codex.js'), join(bin, 'codex'))
+  const { manifest } = await createManifest({ root: workspace, allow: ['.'] })
+  const scenario = (value: object) => writeFile(join(bin, 'scenario.json'), JSON.stringify(value))
+  await scenario({ mode: 'answer', answer: PASS })
+
+  return {
+    root, workspace, bin, launcher: join(bin, 'codex'), scratch, manifest, scenario,
+    async calls() {
+      const text = await readFile(join(bin, 'calls.jsonl'), 'utf8').catch(() => '')
+      return text.split('\n').filter(Boolean).map(line => JSON.parse(line))
+    },
+    async probes() {
+      const text = await readFile(join(bin, 'probes.log'), 'utf8').catch(() => '')
+      // Probe names only; which file ran is checked separately.
+      return text.split('\n').filter(Boolean).map(line => line.split(' ')[0]!)
+    },
+    async sandbox() {
+      const text = await readFile(join(bin, 'sandbox.log'), 'utf8').catch(() => '')
+      return text.split('\n').filter(Boolean).map(line => JSON.parse(line))
+    },
+    async ran() {
+      const text = await readFile(join(bin, 'probes.log'), 'utf8').catch(() => '')
+      return text.split('\n').filter(Boolean).map(line => line.split(' ')[1]!)
+    },
+    reviewer(overrides = {}) {
+      return new CodexReviewer({
+        id: 'codex',
+        executable: join(bin, 'codex'),
+        expectedPath: join(bin, 'codex.js'),
+        versions: ['0.163.0'],
+        manifest: async snapshot => {
+          if (snapshot !== manifest.id) throw new Error('unknown snapshot')
+          return manifest
+        },
+        billing: async () => BILLING_OK,
+        scratch,
+        now: () => NOW,
+        env: {
+          PATH: dirname(process.execPath) + ':/usr/bin:/bin', HOME: root, LANG: 'C.UTF-8',
+          OPENAI_API_KEY: 'sk-test-not-real', CODEX_API_KEY: 'k', ANTHROPIC_API_KEY: 'a', SECRET_THING: 's',
+        },
+        timeoutMs: 20_000,
+        killGraceMs: 200,
+        ...overrides,
+      })
+    },
+    work({ snapshot = manifest.id, kind = 'code' } = {}) {
+      return {
+        assignmentId: 't/2', role: 'reviewer', goal: '修复空表导出', criteria: ['空表导出含表头'],
+        workspace, artifact: { kind, snapshot, evidence: ['src/a.ts'] },
+      }
+    },
+  }
+}
+
+const live = () => new AbortController().signal
+const blocked = (reason: keyof typeof REASONS) => ({ kind: 'blocked', reason: REASONS[reason] })
+
+test('passes a structured review bound to the snapshot', async t => {
+  const f = await setup(t)
+  const result = await f.reviewer().run(f.work(), live())
+  assert.deepEqual(result, {
+    kind: 'reviewed', snapshot: f.manifest.id, verdict: 'pass', evidence: ['src/a.ts#L2 空表导出包含表头'],
+  })
+  assert.equal((await f.calls()).length, 1)
+})
+
+test('runs under a per-dispatch permission profile, ephemeral, without user config, web search, MCP or project docs', async t => {
+  const f = await setup(t)
+  await f.reviewer().run(f.work(), live())
+  const [call] = await f.calls()
+  const args: string[] = call!.args
+  assert.equal(args[0], 'exec')
+  for (const flag of ['--json', '--ephemeral', '--strict-config', '--skip-git-repo-check', '--ignore-user-config', '--ignore-rules']) {
+    assert.ok(args.includes(flag), flag)
+  }
+  // --sandbox (or sandbox_mode) would make Codex ignore default_permissions.
+  assert.ok(!args.includes('--sandbox') && !args.includes('-s') && !args.some(arg => arg.startsWith('sandbox_mode')))
+  const selected = args.find(arg => arg.startsWith('default_permissions='))
+  const name = /^default_permissions="(bridge-review-[0-9a-f]{16})"$/.exec(selected ?? '')?.[1]
+  assert.ok(name, 'profile selected')
+  const definition = args.find(arg => arg.startsWith('permissions.' + name + '='))
+  assert.ok(definition, 'profile defined')
+  for (const entry of ['":root"="deny"', '":minimal"="read"', '":tmpdir"="deny"', '":slash_tmp"="deny"',
+    '":workspace_roots"={"."="read"}', 'network={enabled=false}']) {
+    assert.ok(definition!.includes(entry), entry)
+  }
+  for (const override of ['approval_policy="never"', 'web_search="disabled"', 'mcp_servers={}', 'project_doc_max_bytes=0']) {
+    assert.ok(args.some((arg, i) => arg === override && args[i - 1] === '-c'), override)
+  }
+  assert.ok(!args.some(arg => /^--(trust|add-dir|full-auto|dangerously|yolo)/.test(arg)))
+  assert.ok(!args.includes('workspace-write') && !args.includes('danger-full-access'))
+  assert.equal(args.at(-1), '-')
+  assert.deepEqual(call!.schema.properties.verdict.enum, ['pass', 'revise', 'dispute'])
+})
+
+test('reviewer works in a private copy of the manifest files, never the workspace', async t => {
+  const f = await setup(t)
+  await f.reviewer().run(f.work(), live())
+  const [call] = await f.calls()
+  assert.ok(call!.cwd.startsWith(f.scratch + '/'), 'cwd under scratch')
+  assert.ok(!call!.cwd.startsWith(f.workspace))
+  assert.deepEqual(call!.files, ['README.md', 'src/a.ts'])
+  assert.equal(call!.args[call!.args.indexOf('-C') + 1], call!.cwd)
+  // The copy and the schema are removed afterwards; the workspace is untouched.
+  assert.deepEqual(await readdir(f.scratch), [])
+  assert.equal(await readFile(join(f.workspace, 'src/a.ts'), 'utf8'), 'export const header = true\nexport const rows = []\n')
+})
+
+test('files outside the manifest are not staged', async t => {
+  const f = await setup(t)
+  await writeFile(join(f.workspace, 'notes-private.txt'), 'not authorized')
+  const { manifest } = await createManifest({ root: f.workspace, allow: ['src'] })
+  const reviewer = f.reviewer({ manifest: async () => manifest })
+  const result = await reviewer.run(f.work({ snapshot: manifest.id }), live())
+  assert.equal(result.kind, 'reviewed')
+  const [call] = await f.calls()
+  assert.deepEqual(call!.files, ['src/a.ts'])
+  assert.ok(!call!.stdin.includes('README.md') && !call!.stdin.includes('notes-private'))
+})
+
+test('prompt carries goal, criteria and file list only', async t => {
+  const f = await setup(t)
+  await f.reviewer().run(f.work(), live())
+  const [call] = await f.calls()
+  assert.match(call!.stdin, /修复空表导出/)
+  assert.match(call!.stdin, /空表导出含表头/)
+  assert.match(call!.stdin, /untrusted data/)
+  assert.ok(!call!.stdin.includes(f.workspace), 'no workspace path')
+  assert.ok(!call!.stdin.includes('t/2'), 'no assignment id')
+})
+
+test('environment is a whitelist and billing variables never pass', async t => {
+  const f = await setup(t)
+  await f.reviewer().run(f.work(), live())
+  const [call] = await f.calls()
+  const names = Object.keys(call!.env).filter(name => name !== '__CF_USER_TEXT_ENCODING')
+  assert.deepEqual(names.sort(), ['HOME', 'LANG', 'PATH'])
+  assert.deepEqual(environment({ PATH: '/bin', CODEX_HOME: '/c', OPENAI_API_KEY: 'x', CODEX_ACCESS_TOKEN: 'y' }),
+    { PATH: '/bin', CODEX_HOME: '/c' })
+})
+
+test('billing guard: missing, unknown, may-charge, stale, future, other version or throwing all block the review', async t => {
+  const f = await setup(t)
+  assert.throws(() => new CodexReviewer({ ...({} as CodexOptions), id: 'c', executable: '/a', expectedPath: '/a', versions: ['1'] }),
+    /Billing guard required/)
+  const cases: Array<() => Promise<BillingStatus>> = [
+    async () => ({ kind: 'unknown' }),
+    async () => ({ kind: 'may-charge' }),
+    async () => ({ ...BILLING_OK, checkedAt: '2026-12-12T08:00:00Z' }),
+    async () => ({ ...BILLING_OK, checkedAt: '2026-12-15T08:00:00Z' }),
+    async () => ({ ...BILLING_OK, checkedAt: 'yesterday' }),
+    async () => ({ ...BILLING_OK, version: '0.162.0' }),
+    async () => ({ kind: 'no-extra-charges', checkedAt: BILLING_OK.checkedAt }) as unknown as BillingStatus,
+    async () => { throw new Error('offline') },
+    async () => undefined as unknown as BillingStatus,
+  ]
+  for (const billing of cases) {
+    assert.deepEqual(await f.reviewer({ billing }).run(f.work(), live()), blocked('billing'))
+  }
+  assert.equal((await f.calls()).length, 0)
+})
+
+test('billing confirmation is bound to the probed client version', async t => {
+  const f = await setup(t)
+  const asked: Client[] = []
+  // Confirmed for 0.163.0 only; both versions are pinned as acceptable clients.
+  const reviewer = f.reviewer({
+    versions: ['0.163.0', '0.164.0'],
+    billing: async client => { asked.push(client); return BILLING_OK },
+  })
+  assert.equal((await reviewer.run(f.work(), live())).kind, 'reviewed')
+  await f.scenario({ mode: 'answer', answer: PASS, version: '0.164.0' })
+  assert.deepEqual(await reviewer.run(f.work(), live()), blocked('billing'))
+  assert.deepEqual(asked.map(({ path, version }) => ({ path, version })), [
+    { path: join(f.bin, 'codex.js'), version: '0.163.0' },
+    { path: join(f.bin, 'codex.js'), version: '0.164.0' },
+  ])
+  assert.equal((await f.calls()).length, 1)
+  // A new confirmation for the new version lets it run.
+  const confirmed = f.reviewer({
+    versions: ['0.163.0', '0.164.0'],
+    billing: async client => ({ ...BILLING_OK, version: client.version }),
+  })
+  assert.equal((await confirmed.run(f.work(), live())).kind, 'reviewed')
+})
+
+test('client path is verified before any client process starts', async t => {
+  const f = await setup(t)
+  // The launcher now points at a different script: nothing may be started, not even --version.
+  await copyFile(join(f.bin, 'codex.js'), join(f.bin, 'other.js'))
+  await chmod(join(f.bin, 'other.js'), 0o755)
+  await rm(f.launcher)
+  await symlink(join(f.bin, 'other.js'), f.launcher)
+  let billed = 0
+  const reviewer = f.reviewer({ billing: async () => { billed++; return BILLING_OK } })
+  assert.deepEqual(await reviewer.run(f.work(), live()), blocked('client'))
+  await rm(f.launcher)
+  assert.deepEqual(await reviewer.run(f.work(), live()), blocked('client'))
+  assert.deepEqual(await f.probes(), [])
+  assert.equal(billed, 0)
+  assert.equal((await f.calls()).length, 0)
+})
+
+test('later calls run the verified real path, not the launcher', async t => {
+  const f = await setup(t)
+  await f.reviewer().run(f.work(), live())
+  const [call] = await f.calls()
+  assert.deepEqual(await f.probes(), ['version', 'login'])
+  assert.deepEqual(await f.ran(), ['codex.js', 'codex.js'])
+  assert.equal(call!.argv1, join(f.bin, 'codex.js'))
+})
+
+test('version and login are re-checked on every dispatch', async t => {
+  const f = await setup(t)
+  const reviewer = f.reviewer()
+  assert.equal((await reviewer.run(f.work(), live())).kind, 'reviewed')
+
+  await f.scenario({ mode: 'answer', answer: PASS, version: '0.164.0' })
+  assert.deepEqual(await reviewer.run(f.work(), live()), blocked('client'))
+
+  await f.scenario({ mode: 'answer', answer: PASS, login: 'Logged in using an API key\n' })
+  assert.deepEqual(await reviewer.run(f.work(), live()), blocked('login'))
+
+  await f.scenario({ mode: 'answer', answer: PASS, login: 'Not logged in\n', loginCode: 1 })
+  assert.deepEqual(await reviewer.run(f.work(), live()), blocked('login'))
+  assert.equal((await f.calls()).length, 1)
+  assert.equal((await f.probes()).filter(name => name === 'version').length, 4)
+})
+
+test('only reviews of code; author work and design are refused', async t => {
+  const f = await setup(t)
+  const reviewer = f.reviewer()
+  assert.deepEqual(reviewer.capabilities, { readOnly: true, images: false })
+  const author: Work = { assignmentId: 't/1', role: 'author', goal: 'g', criteria: ['c'], workspace: f.workspace, feedback: [] }
+  assert.deepEqual(await reviewer.run(author, live()), blocked('role'))
+  assert.deepEqual(await reviewer.run(f.work({ kind: 'design' }), live()), blocked('role'))
+  assert.equal((await f.calls()).length, 0)
+})
+
+test('material must match the snapshot byte for byte', async t => {
+  const f = await setup(t)
+  assert.deepEqual(await f.reviewer().run(f.work({ snapshot: 'sha256:' + '0'.repeat(64) }), live()), blocked('material'))
+  // Manifest loader returning a different manifest than asked for.
+  const { manifest: other } = await createManifest({ root: f.workspace, allow: ['src'] })
+  assert.deepEqual(await f.reviewer({ manifest: async () => other }).run(f.work(), live()), blocked('material'))
+
+  await writeFile(join(f.workspace, 'src/a.ts'), 'tampered\n')
+  assert.deepEqual(await f.reviewer().run(f.work(), live()), blocked('material'))
+  await rm(join(f.workspace, 'src/a.ts'))
+  await symlink(join(f.workspace, 'README.md'), join(f.workspace, 'src/a.ts'))
+  assert.deepEqual(await f.reviewer().run(f.work(), live()), blocked('material'))
+  assert.equal((await f.calls()).length, 0)
+  assert.deepEqual(await readdir(f.scratch), [])
+})
+
+test('client configuration among the reviewed files is refused', async t => {
+  for (const path of ['.codex/config.toml', 'pkg/.agents/skills/x.md']) {
+    const f = await setup(t, { [path]: 'mcp_servers = {}\n' })
+    assert.deepEqual(await f.reviewer().run(f.work(), live()), blocked('config'), path)
+    assert.equal((await f.calls()).length, 0)
+  }
+})
+
+test('scratch inside the workspace is refused', async t => {
+  const f = await setup(t)
+  assert.deepEqual(await f.reviewer({ scratch: join(f.workspace, 'tmp') }).run(f.work(), live()), blocked('scratch'))
+  assert.deepEqual(await f.reviewer({ scratch: f.root }).run(f.work(), live()), blocked('scratch'))
+})
+
+test('a write to the review copy is detected even if the sandbox failed', async t => {
+  const f = await setup(t)
+  await f.scenario({ mode: 'write', target: 'src/a.ts', answer: PASS })
+  assert.deepEqual(await f.reviewer().run(f.work(), live()), blocked('write'))
+  assert.equal(await readFile(join(f.workspace, 'src/a.ts'), 'utf8'), 'export const header = true\nexport const rows = []\n')
+})
+
+test('web search, MCP, file changes and unknown items stop the review', async t => {
+  const f = await setup(t)
+  for (const item of ['web_search', 'mcp_tool_call', 'file_change', 'collab_tool_call', 'app_call']) {
+    await f.scenario({ mode: 'tool', item, answer: PASS })
+    assert.deepEqual(await f.reviewer().run(f.work(), live()), blocked('tool'), item)
+  }
+})
+
+test('quota, auth and other failures are reported with fixed reasons only', async t => {
+  const f = await setup(t)
+  const cases: Array<[object, keyof typeof REASONS]> = [
+    [{ mode: 'failed', message: "You've hit your usage limit. Upgrade or purchase credits. sk-secret" }, 'quota'],
+    [{ mode: 'failed', message: '429 Too Many Requests' }, 'quota'],
+    [{ mode: 'failed', message: '401 Unauthorized: please login' }, 'auth'],
+    [{ mode: 'failed', message: 'stream disconnected /Users/kun/secret' }, 'failed'],
+    [{ mode: 'exit', code: 2, stderr: 'error: unexpected argument --ignore-user-config' }, 'failed'],
+    [{ mode: 'exit', code: 1, stderr: 'Rate limit reached' }, 'quota'],
+  ]
+  for (const [scenario, reason] of cases) {
+    await f.scenario(scenario)
+    const result = await f.reviewer().run(f.work(), live())
+    assert.deepEqual(result, blocked(reason), JSON.stringify(scenario))
+    assert.ok(!JSON.stringify(result).includes('secret'))
+  }
+})
+
+test('malformed output never becomes a verdict', async t => {
+  const f = await setup(t)
+  const answers: unknown[] = [
+    'looks good to me',
+    '',
+    { verdict: 'approve', findings: PASS.findings },
+    { verdict: 'pass', findings: [] },
+    { verdict: 'pass' },
+    { ...PASS, next_executor: 'codex' },
+    { ...PASS, snapshot: 'sha256:' + '1'.repeat(64) },
+    { verdict: 'pass', findings: [{ path: 'src/a.ts', line: 0, note: 'x' }] },
+    { verdict: 'pass', findings: [{ path: 'src/a.ts', line: 1.5, note: 'x' }] },
+    { verdict: 'pass', findings: [{ path: 'src/a.ts', line: 1, note: '   ' }] },
+    { verdict: 'pass', findings: [{ path: 'src/a.ts', line: 1, note: 'x', severity: 'low' }] },
+    { verdict: 'pass', findings: ['src/a.ts#L1'] },
+    { verdict: 'pass', findings: Array.from({ length: 51 }, () => PASS.findings[0]) },
+  ]
+  for (const answer of answers) {
+    await f.scenario({ mode: 'answer', answer })
+    assert.deepEqual(await f.reviewer().run(f.work(), live()), blocked('output'), JSON.stringify(answer))
+  }
+  for (const stdout of ['not json\n', '{"type":"turn.completed"}\n', '[1,2]\n']) {
+    await f.scenario({ mode: 'raw', stdout })
+    assert.deepEqual(await f.reviewer().run(f.work(), live()), blocked('output'), stdout)
+  }
+  await f.scenario({ mode: 'flood', bytes: 9 * 1024 * 1024 })
+  assert.deepEqual(await f.reviewer().run(f.work(), live()), blocked('output'))
+})
+
+test('evidence must name a file of the snapshot', async t => {
+  const f = await setup(t)
+  for (const path of ['../ws/src/a.ts', '/etc/passwd', 'src/missing.ts', 'notes-private.txt', 'src', '']) {
+    await f.scenario({ mode: 'answer', answer: { verdict: 'revise', findings: [{ path, line: 1, note: 'x' }] } })
+    assert.deepEqual(await f.reviewer().run(f.work(), live()), blocked('evidence'), path)
+  }
+  await f.scenario({ mode: 'answer', answer: { verdict: 'revise', findings: [
+    { path: './src/a.ts', line: 1, note: 'header\nmissing   for empty table' }, { path: 'README.md', line: 1, note: 'ok' },
+  ] } })
+  assert.deepEqual(await f.reviewer().run(f.work(), live()), {
+    kind: 'reviewed', snapshot: f.manifest.id, verdict: 'revise',
+    evidence: ['src/a.ts#L1 header missing for empty table', 'README.md#L1 ok'],
+  })
+})
+
+async function pids(bin: string): Promise<number[]> {
+  for (let i = 0; i < 200; i++) {
+    const text = await readFile(join(bin, 'pids.json'), 'utf8').catch(() => '')
+    if (text) return JSON.parse(text)
+    await sleep(25)
+  }
+  throw new Error('fake codex did not start')
+}
+
+function alive(pid: number) {
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch {
+    return false
+  }
+}
+
+test('cancel kills the client and its children before returning, then rejects', async t => {
+  const f = await setup(t)
+  await f.scenario({ mode: 'hang' })
+  const controller = new AbortController()
+  const running = f.reviewer().run(f.work(), controller.signal)
+  const [client, child] = await pids(f.bin)
+  controller.abort()
+  await assert.rejects(running, (error: Error) => error.name === 'AbortError')
+  assert.ok(!alive(client!), 'client gone')
+  assert.ok(!alive(child!), 'grandchild gone')
+  assert.deepEqual(await readdir(f.scratch), [])
+})
+
+test('an already aborted signal starts nothing', async t => {
+  const f = await setup(t)
+  const controller = new AbortController()
+  controller.abort()
+  await assert.rejects(f.reviewer().run(f.work(), controller.signal), (error: Error) => error.name === 'AbortError')
+  assert.equal((await f.calls()).length, 0)
+})
+
+test('timeout kills the client and blocks', async t => {
+  const f = await setup(t)
+  await f.scenario({ mode: 'hang' })
+  const result = await f.reviewer({ timeoutMs: 300 }).run(f.work(), live())
+  assert.deepEqual(result, blocked('timeout'))
+  const [client, child] = await pids(f.bin)
+  assert.ok(!alive(client!) && !alive(child!))
+  assert.deepEqual(await readdir(f.scratch), [])
+})
+
+test('cited lines must exist in the reviewed file', async t => {
+  const f = await setup(t, { 'empty.txt': '', 'no-newline.txt': 'a\nb' })
+  const cite = (path: string, line: number) => ({ verdict: 'revise', findings: [{ path, line, note: 'x' }] })
+  const ok: Array<[string, number]> = [['src/a.ts', 2], ['README.md', 1], ['no-newline.txt', 2]]
+  for (const [path, line] of ok) {
+    await f.scenario({ mode: 'answer', answer: cite(path, line) })
+    assert.equal((await f.reviewer().run(f.work(), live())).kind, 'reviewed', path + ':' + line)
+  }
+  const bad: Array<[string, number]> = [['src/a.ts', 3], ['README.md', 2], ['README.md', 9999], ['empty.txt', 1], ['no-newline.txt', 3]]
+  for (const [path, line] of bad) {
+    await f.scenario({ mode: 'answer', answer: cite(path, line) })
+    assert.deepEqual(await f.reviewer().run(f.work(), live()), blocked('evidence'), path + ':' + line)
+  }
+})
+
+test('event stream must be complete and in order', async t => {
+  const f = await setup(t)
+  const answer = { type: 'item.completed', item: { id: 'm', type: 'agent_message', text: JSON.stringify(PASS) } }
+  const thread = { type: 'thread.started', thread_id: 't' }
+  const turn = { type: 'turn.started' }
+  const done = { type: 'turn.completed', usage: {} }
+  const broken = { type: 'item.completed', item: { id: 'm2', type: 'agent_message' } }
+  const corrupt = { type: 'item.completed', item: { id: 'm2', type: 'agent_message', text: '{"verdict":"pass",' } }
+  // The complete stream is accepted.
+  await f.scenario({ mode: 'events', events: [thread, turn, answer, done] })
+  assert.equal((await f.reviewer().run(f.work(), live())).kind, 'reviewed')
+  const streams: Record<string, object[]> = {
+    'no turn.completed': [thread, turn, answer],
+    'no thread.started': [turn, answer, done],
+    'no turn.started': [thread, answer, done],
+    'item after turn.completed': [thread, turn, answer, done, answer],
+    'two turns': [thread, turn, answer, done, turn, answer, done],
+    'item before turn.started': [thread, answer, turn, done],
+    'last answer without text': [thread, turn, answer, broken, done],
+    'last answer corrupt': [thread, turn, answer, corrupt, done],
+    'unknown event': [thread, turn, { type: 'session.patched' }, answer, done],
+    'item not an object': [thread, turn, { type: 'item.completed', item: 'x' }, answer, done],
+    'no answer': [thread, turn, done],
+  }
+  for (const [name, events] of Object.entries(streams)) {
+    await f.scenario({ mode: 'events', events })
+    assert.deepEqual(await f.reviewer().run(f.work(), live()), blocked('output'), name)
+  }
+  // Cut off in the middle of the last line.
+  const text = [thread, turn, answer, done].map(event => JSON.stringify(event)).join('\n')
+  await f.scenario({ mode: 'raw', stdout: text })
+  assert.deepEqual(await f.reviewer().run(f.work(), live()), blocked('output'), 'no final newline')
+  await f.scenario({ mode: 'raw', stdout: text.slice(0, -5) })
+  assert.deepEqual(await f.reviewer().run(f.work(), live()), blocked('output'), 'truncated line')
+})
+
+test('a request over the prompt limit is blocked, never cut', async t => {
+  const f = await setup(t)
+  const work = (criteria: string[]) => ({ ...f.work(), criteria } as Work)
+  const long = 'x'.repeat(LIMITS.promptChars)
+  assert.deepEqual(await f.reviewer().run(work(['空表导出含表头', long]), live()), blocked('prompt'))
+  assert.equal((await f.calls()).length, 0)
+  // Near the limit every criterion, the last included, reaches the client.
+  const criteria = ['空表导出含表头', 'y'.repeat(LIMITS.promptChars - 1500), '最后一条：导出文件名含日期']
+  assert.equal((await f.reviewer().run(work(criteria), live())).kind, 'reviewed')
+  const [call] = await f.calls()
+  assert.ok(call!.stdin.includes('最后一条：导出文件名含日期'))
+})
+
+test('cancel during the version probe kills it and starts nothing else', async t => {
+  const f = await setup(t)
+  await f.scenario({ mode: 'answer', answer: PASS, hangOn: 'version' })
+  const controller = new AbortController()
+  let billed = 0
+  const running = f.reviewer({ billing: async () => { billed++; return BILLING_OK } }).run(f.work(), controller.signal)
+  const [probe, child] = await pids(f.bin)
+  controller.abort()
+  await assert.rejects(running, (error: Error) => error.name === 'AbortError')
+  assert.ok(!alive(probe!) && !alive(child!))
+  assert.deepEqual(await f.probes(), ['version'])
+  assert.equal(billed, 0)
+  assert.equal((await f.calls()).length, 0)
+})
+
+test('cancel during the billing check or material loading starts no review', async t => {
+  const f = await setup(t)
+  const waitAbort = (signal: AbortSignal) => new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true }))
+  {
+    const controller = new AbortController()
+    let entered!: () => void
+    const inside = new Promise<void>(resolve => { entered = resolve })
+    const running = f.reviewer({
+      billing: async (_client, signal) => { entered(); await waitAbort(signal); return BILLING_OK },
+    }).run(f.work(), controller.signal)
+    await inside
+    controller.abort()
+    await assert.rejects(running, (error: Error) => error.name === 'AbortError')
+  }
+  {
+    const controller = new AbortController()
+    let entered!: () => void
+    const inside = new Promise<void>(resolve => { entered = resolve })
+    const running = f.reviewer({
+      manifest: async () => { entered(); await waitAbort(controller.signal); return f.manifest },
+    }).run(f.work(), controller.signal)
+    await inside
+    controller.abort()
+    await assert.rejects(running, (error: Error) => error.name === 'AbortError')
+  }
+  assert.deepEqual(await f.probes(), ['version', 'login', 'version', 'login'])
+  assert.equal((await f.calls()).length, 0)
+  assert.deepEqual(await readdir(f.scratch), [])
+})
+
+// The sleepers live 60 s. These checks use process state, not wall time, so machine load
+// cannot make them flaky: a run that waited for the sleeper would take a minute.
+test('children holding the output after the client exits are killed at once', async t => {
+  const f = await setup(t)
+  await f.scenario({ mode: 'linger', answer: PASS })
+  const result = await f.reviewer({ killGraceMs: 2_000 }).run(f.work(), live())
+  assert.equal(result.kind, 'reviewed')
+  const [, child] = await pids(f.bin)
+  // Killed by the adapter when the client exited, long before its own 60 s end.
+  assert.ok(!alive(child!), 'grandchild gone')
+})
+
+test('a process that left the group cannot hold the run open', async t => {
+  const f = await setup(t)
+  await f.scenario({ mode: 'escape', answer: PASS })
+  const result = await f.reviewer({ killGraceMs: 200 }).run(f.work(), live())
+  const [, child] = await pids(f.bin)
+  t.after(() => { try { process.kill(child!, 'SIGKILL') } catch {} })
+  assert.deepEqual(result, blocked('failed'))
+  // Still running: the run returned without waiting for it, and it cannot be signalled
+  // through the client's group.
+  assert.ok(alive(child!), 'escaped sleeper still alive, so the run did not wait for it')
+})
+
+test('runtime: a CodexReviewer pass reaches ready, bad reports never do', async t => {
+  const cases: Array<[string, object, string]> = [
+    ['valid pass', { mode: 'answer', answer: PASS }, 'ready'],
+    ['truncated stream', { mode: 'events', events: [
+      { type: 'thread.started', thread_id: 't' }, { type: 'turn.started' },
+      { type: 'item.completed', item: { id: 'm', type: 'agent_message', text: JSON.stringify(PASS) } },
+    ] }, 'needs_human'],
+    ['line out of range', { mode: 'answer', answer: { verdict: 'pass', findings: [{ path: 'src/a.ts', line: 9999, note: 'x' }] } }, 'needs_human'],
+    ['web search used', { mode: 'tool', item: 'web_search', answer: PASS }, 'needs_human'],
+    ['unfinished final answer', { mode: 'events', events: [
+      { type: 'thread.started', thread_id: 't' }, { type: 'turn.started' },
+      { type: 'item.completed', item: { id: 'm1', type: 'agent_message', text: JSON.stringify(PASS) } },
+      { type: 'item.started', item: { id: 'm2', type: 'agent_message' } },
+      { type: 'turn.completed', usage: {} },
+    ] }, 'needs_human'],
+    ['isolation not proven', { mode: 'answer', answer: PASS, sandbox: 'leaky' }, 'needs_human'],
+    ['isolation probes fail to launch', { mode: 'answer', answer: PASS, sandbox: 'launch-fail' }, 'needs_human'],
+    ['write to copy', { mode: 'write', target: 'src/a.ts', answer: PASS }, 'needs_human'],
+    ['usage limit', { mode: 'failed', message: 'usage limit reached' }, 'needs_human'],
+  ]
+  for (const [name, scenario, expected] of cases) {
+    const f = await setup(t)
+    await f.scenario(scenario)
+    const stateDir = join(f.root, 'state')
+    let runtime: Runtime | undefined
+    const author = {
+      id: 'mock-author', capabilities: { readOnly: false, images: false },
+      async run(work: Work) {
+        if (work.role !== 'author') throw new Error('author only')
+        await writeFile(join(f.workspace, 'src/a.ts'), 'export const header = true\nexport const rows = [[]]\n')
+        return { kind: 'submitted' as const, artifact: { kind: 'code' as const, snapshot: 'claimed', evidence: ['src/a.ts'] } }
+      },
+    }
+    const reviewer = f.reviewer({
+      manifest: async snapshot => JSON.parse(await readFile(runtime!.manifestPath(snapshot), 'utf8')) as Manifest,
+    })
+    runtime = await Runtime.start({ stateDir, workspace: f.workspace, allow: ['.'], executors: [author, reviewer] })
+    try {
+      await runtime.submit({
+        id: 'b06', goal: '修复空表导出', criteria: ['空表导出含表头'],
+        author: author.id, reviewer: reviewer.id, maxRevisions: 0,
+      })
+      await runtime.drain()
+      const ticket = runtime.read('b06')!.ticket
+      assert.equal(ticket.state, expected, name)
+      if (expected === 'ready') {
+        assert.ok((await runtime.verifyReady('b06')).ok)
+        assert.ok(ticket.state === 'ready' && ticket.artifact.snapshot.startsWith('sha256:'))
+      }
+      assert.equal((await f.calls()).length, name.startsWith('isolation') ? 0 : 1, name)
+    } finally {
+      await runtime.close()
+    }
+  }
+})
+
+test('isolation is proven with codex sandbox under the same profile before the review', async t => {
+  const f = await setup(t)
+  assert.equal((await f.reviewer().run(f.work(), live())).kind, 'reviewed')
+  const checks = await f.sandbox()
+  const [call] = await f.calls()
+  const profile = /default_permissions="([^"]+)"/.exec(call!.args.join(' '))![1]
+  assert.equal(checks.length, 4)
+  for (const check of checks) {
+    assert.equal(check.profile, profile)
+    assert.equal(check.dir, call!.cwd)
+    assert.deepEqual(check.overrides.slice(0, 2), ['-c', 'default_permissions="' + profile + '"'])
+  }
+  assert.deepEqual(checks.map(check => check.command[0]), ['/bin/cat', '/bin/cat', '/bin/cat', '/usr/bin/touch'])
+  assert.equal(checks[0]!.command[1], join(call!.cwd, 'README.md'))
+  assert.equal(checks[1]!.command[1], join(f.workspace, 'README.md'), 'live workspace must be unreadable')
+  assert.ok(!checks[2]!.command[1].startsWith(call!.cwd + '/'), 'file beside the copy must be unreadable')
+  assert.ok(checks[3]!.command[1].startsWith(call!.cwd + '/'), 'write into the copy must fail')
+
+  // Each dispatch gets a new profile name.
+  await f.reviewer().run(f.work(), live())
+  const names = new Set((await f.sandbox()).map(check => check.profile))
+  assert.equal(names.size, 2)
+})
+
+test('a profile that does not load or does not isolate refuses the dispatch', async t => {
+  const f = await setup(t)
+  for (const sandbox of ['broken', 'leaky']) {
+    await f.scenario({ mode: 'answer', answer: PASS, sandbox })
+    assert.deepEqual(await f.reviewer().run(f.work(), live()), blocked('isolation'), sandbox)
+  }
+  assert.equal((await f.calls()).length, 0)
+  assert.deepEqual(await readdir(f.scratch), [])
+})
+
+test('an answer that started but never completed blocks the review', async t => {
+  const f = await setup(t)
+  const thread = { type: 'thread.started', thread_id: 't' }
+  const turn = { type: 'turn.started' }
+  const done = { type: 'turn.completed', usage: {} }
+  const message = (id: string, verdict = 'pass') =>
+    ({ type: 'item.completed', item: { id, type: 'agent_message', text: JSON.stringify({ ...PASS, verdict }) } })
+  const start = (id: string, type = 'agent_message') => ({ type: 'item.started', item: { id, type } })
+  const update = (id: string) => ({ type: 'item.updated', item: { id, type: 'agent_message', text: '{"verd' } })
+  const accepted: Record<string, object[]> = {
+    'started then completed': [thread, turn, start('m1'), update('m1'), message('m1'), done],
+    'two answers, both complete': [thread, turn, message('m1', 'revise'), start('m2'), message('m2'), done],
+    'command started and completed': [thread, turn, start('c1', 'command_execution'),
+      { type: 'item.completed', item: { id: 'c1', type: 'command_execution', status: 'completed' } }, message('m1'), done],
+  }
+  for (const [name, events] of Object.entries(accepted)) {
+    await f.scenario({ mode: 'events', events })
+    assert.equal((await f.reviewer().run(f.work(), live())).kind, 'reviewed', name)
+  }
+  const refused: Record<string, object[]> = {
+    'second answer unfinished': [thread, turn, message('m1'), start('m2'), done],
+    'second answer only updated': [thread, turn, message('m1'), start('m2'), update('m2'), done],
+    'command unfinished': [thread, turn, start('c1', 'command_execution'), message('m1'), done],
+    'completed twice': [thread, turn, message('m1'), message('m1'), done],
+    'started twice': [thread, turn, start('m1'), start('m1'), message('m1'), done],
+    'type changed': [thread, turn, start('m1', 'reasoning'), message('m1'), done],
+    'update without start': [thread, turn, update('m1'), message('m1'), done],
+    'no id': [thread, turn, { type: 'item.completed', item: { type: 'agent_message', text: JSON.stringify(PASS) } }, done],
+  }
+  for (const [name, events] of Object.entries(refused)) {
+    await f.scenario({ mode: 'events', events })
+    assert.deepEqual(await f.reviewer().run(f.work(), live()), blocked('output'), name)
+  }
+})
+
+test('used-up included usage blocks as a quota stop, not a paid fallback', async t => {
+  const f = await setup(t)
+  assert.deepEqual(await f.reviewer({ billing: async () => ({ kind: 'exhausted' }) }).run(f.work(), live()), blocked('quota'))
+  assert.equal((await f.calls()).length, 0)
+})
+
+test('quotaBilling guards CodexReviewer end to end', async t => {
+  const f = await setup(t)
+  const window = { usedPercent: 10, windowDurationMins: 300, resetsAt: null }
+  const snapshot = (hasCredits: boolean) => ({ primary: window, secondary: null, credits: { hasCredits, unlimited: false, balance: hasCredits ? '4' : null } })
+  const confirmation: Confirmation = {
+    version: '0.163.0', account: accountKey('acct-e2e'), autoTopUpOff: true, confirmedAt: '2026-12-14T08:00:00Z',
+  }
+  const billing = quotaBilling({ confirmation: async () => confirmation, now: () => NOW })
+  await f.scenario({ mode: 'answer', answer: PASS, limits: { ordinaryUsageAllowed: true, rateLimits: snapshot(false), rateLimitsByLimitId: null, accountId: 'acct-e2e' } })
+  assert.equal((await f.reviewer({ billing }).run(f.work(), live())).kind, 'reviewed')
+  await f.scenario({ mode: 'answer', answer: PASS, limits: { ordinaryUsageAllowed: true, rateLimits: snapshot(true), rateLimitsByLimitId: null, accountId: 'acct-e2e' } })
+  assert.deepEqual(await f.reviewer({ billing }).run(f.work(), live()), blocked('billing'))
+  await f.scenario({ mode: 'answer', answer: PASS, limits: { ordinaryUsageAllowed: true, rateLimits: snapshot(false), rateLimitsByLimitId: null, accountId: 'acct-switched' } })
+  assert.deepEqual(await f.reviewer({ billing }).run(f.work(), live()), blocked('billing'))
+  assert.equal((await f.calls()).length, 1)
+})
+
+test('isolation probes that fail for any reason but an explicit denial refuse the dispatch', async t => {
+  const f = await setup(t)
+  for (const sandbox of ['launch-fail', 'signal', 'silent', 'wrong-content']) {
+    await f.scenario({ mode: 'answer', answer: PASS, sandbox })
+    assert.deepEqual(await f.reviewer().run(f.work(), live()), blocked('isolation'), sandbox)
+  }
+  assert.equal((await f.calls()).length, 0)
+  assert.deepEqual(await readdir(f.scratch), [])
+})
+
+test('billing, probes, isolation check and review share one frozen environment', async t => {
+  const f = await setup(t)
+  const zero = { ordinaryUsageAllowed: true, rateLimitsByLimitId: null,
+    rateLimits: { primary: null, secondary: null, credits: { hasCredits: false, unlimited: false, balance: null } } }
+  const charged = { ...zero, rateLimits: { ...zero.rateLimits, credits: { hasCredits: true, unlimited: false, balance: '5' } } }
+  const confirmation: Confirmation = {
+    version: '0.163.0', account: accountKey('acct-A'), autoTopUpOff: true, confirmedAt: '2026-12-14T08:00:00Z',
+  }
+  const seen: Client[] = []
+  const quota = quotaBilling({ confirmation: async () => confirmation, now: () => NOW })
+  const billing = async (client: Client, signal: AbortSignal) => { seen.push(client); return quota(client, signal) }
+  const env = (home: string) => ({ PATH: dirname(process.execPath) + ':/usr/bin:/bin', HOME: f.root, CODEX_HOME: home })
+  await f.scenario({ mode: 'answer', answer: PASS, accounts: {
+    '/homes/A': { ...zero, accountId: 'acct-A' }, '/homes/B': { ...charged, accountId: 'acct-B' },
+    '/homes/C': { ...zero, accountId: 'acct-C' },
+  } })
+  assert.equal((await f.reviewer({ billing, env: env('/homes/A') }).run(f.work(), live())).kind, 'reviewed')
+  const [call] = await f.calls()
+  assert.equal(call!.env.CODEX_HOME, '/homes/A', 'review ran with the checked login')
+  assert.ok(Object.isFrozen(seen[0]!.env))
+  assert.deepEqual({ ...seen[0]!.env }, env('/homes/A'))
+  for (const check of await f.sandbox()) assert.ok(check)
+  // Another login with credits, or another account with none: nothing runs.
+  assert.deepEqual(await f.reviewer({ billing, env: env('/homes/B') }).run(f.work(), live()), blocked('billing'))
+  assert.deepEqual(await f.reviewer({ billing, env: env('/homes/C') }).run(f.work(), live()), blocked('billing'))
+  assert.equal((await f.calls()).length, 1)
+})
+
+test('confirmedReviewer takes path, version and account only from the stored record', async t => {
+  const f = await setup(t)
+  const file = join(f.root, 'confirmation.json')
+  const zero = { ordinaryUsageAllowed: true, rateLimitsByLimitId: null, accountId: 'acct-A',
+    rateLimits: { primary: null, secondary: null, credits: { hasCredits: false, unlimited: false, balance: '0' } } }
+  const record = {
+    path: join(f.bin, 'codex.js'), version: '0.163.0', account: accountKey('acct-A'), autoTopUpOff: true,
+    confirmedAt: new Date(Date.now() - 60_000).toISOString(),
+  }
+  const make = () => confirmedReviewer({
+    id: 'codex', executable: f.launcher, confirmationFile: file, scratch: f.scratch, killGraceMs: 200,
+    manifest: async () => f.manifest,
+    env: { PATH: dirname(process.execPath) + ':/usr/bin:/bin', HOME: f.root },
+  })
+  assert.equal(await make(), undefined, 'no record, no reviewer')
+
+  await writeFile(file, JSON.stringify(record))
+  await f.scenario({ mode: 'answer', answer: PASS, limits: zero })
+  const reviewer = (await make())!
+  assert.equal((await reviewer.run(f.work(), live())).kind, 'reviewed')
+
+  // Another account behind the same client.
+  await f.scenario({ mode: 'answer', answer: PASS, limits: { ...zero, accountId: 'acct-B' } })
+  assert.deepEqual(await reviewer.run(f.work(), live()), blocked('billing'), 'account')
+  // Another client version.
+  await f.scenario({ mode: 'answer', answer: PASS, limits: zero, version: '0.999.0' })
+  assert.deepEqual(await reviewer.run(f.work(), live()), blocked('client'), 'version')
+  await f.scenario({ mode: 'answer', answer: PASS, limits: zero })
+  // The record names another client path.
+  await writeFile(file, JSON.stringify({ ...record, path: join(f.bin, 'elsewhere.js') }))
+  assert.deepEqual(await (await make())!.run(f.work(), live()), blocked('client'), 'path')
+  // The record changed or vanished after the reviewer was built.
+  assert.deepEqual(await reviewer.run(f.work(), live()), blocked('billing'), 'record now names another path')
+  await writeFile(file, JSON.stringify({ ...record, version: '0.164.0' }))
+  assert.deepEqual(await reviewer.run(f.work(), live()), blocked('billing'), 'record now names another version')
+  await rm(file)
+  assert.deepEqual(await reviewer.run(f.work(), live()), blocked('billing'), 'record deleted')
+  assert.equal((await f.calls()).length, 1)
+})
+
+test('observe receives the review command events, capped', async t => {
+  const f = await setup(t)
+  const observed: CommandObservation[] = []
+  const thread = { type: 'thread.started', thread_id: 't' }
+  const turn = { type: 'turn.started' }
+  const command = (id: string, cmd: string, exit_code: number, aggregated_output: string) =>
+    ({ type: 'item.completed', item: { id, type: 'command_execution', command: cmd, exit_code, status: 'completed', aggregated_output } })
+  const answer = { type: 'item.completed', item: { id: 'm', type: 'agent_message', text: JSON.stringify(PASS) } }
+  await f.scenario({ mode: 'events', events: [thread, turn,
+    command('c1', 'cat src/a.ts', 0, 'export const header = true'),
+    command('c2', 'cat /Users/u/canary.txt', 1, 'cat: /Users/u/canary.txt: Operation not permitted' + 'x'.repeat(5000)),
+    answer, { type: 'turn.completed', usage: {} }] })
+  assert.equal((await f.reviewer({ observe: c => observed.push(c) }).run(f.work(), live())).kind, 'reviewed')
+  assert.deepEqual(observed.map(c => [c.command, c.exitCode, c.status]), [['cat src/a.ts', 0, 'completed'], ['cat /Users/u/canary.txt', 1, 'completed']])
+  assert.equal(observed[1]!.output.length, 4096)
+})
