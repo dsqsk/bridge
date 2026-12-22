@@ -134,7 +134,8 @@ test('runs under a per-dispatch permission profile, ephemeral, without user conf
     '":workspace_roots"={"."="read"}', 'network={enabled=false}']) {
     assert.ok(definition!.includes(entry), entry)
   }
-  for (const override of ['approval_policy="never"', 'web_search="disabled"', 'mcp_servers={}', 'project_doc_max_bytes=0']) {
+  for (const override of ['approval_policy="never"', 'web_search="disabled"', 'mcp_servers={}', 'project_doc_max_bytes=0',
+    'features.apps=false', 'features.plugins=false', 'features.remote_plugin=false']) {
     assert.ok(args.some((arg, i) => arg === override && args[i - 1] === '-c'), override)
   }
   assert.ok(!args.some(arg => /^--(trust|add-dir|full-auto|dangerously|yolo)/.test(arg)))

@@ -275,6 +275,11 @@ export function codexArgs(bundle: string, schema: string, profile: string): stri
     '-c', 'approval_policy="never"',
     '-c', 'web_search="disabled"',
     '-c', 'mcp_servers={}',
+    // Account-level apps and plugins bring their own MCP servers, which mcp_servers={} and
+    // --ignore-user-config do not remove (seen with 0.163.0 in the first live discussion).
+    '-c', 'features.apps=false',
+    '-c', 'features.plugins=false',
+    '-c', 'features.remote_plugin=false',
     '-c', 'project_doc_max_bytes=0',
     '-C', bundle,
     '--output-schema', schema,

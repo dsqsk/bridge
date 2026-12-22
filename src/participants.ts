@@ -22,6 +22,9 @@ export interface NativeOptions {
   readonly env?: Readonly<Record<string, string | undefined>>
   readonly timeoutMs?: number
   readonly killGraceMs?: number
+  // Receives the raw output of each question, for local diagnosis only. It may hold account
+  // details, so it must stay out of the discussion record, reports and version control.
+  readonly observe?: (run: Run) => Promise<void>
 }
 
 export type Family = 'codex' | 'claude' | 'antigravity'
@@ -95,7 +98,7 @@ const ADAPTERS: Readonly<Record<Family, Adapter>> = {
     async invoke(prompt, schema, _dirs, model) {
       return {
         // The prompt has to be an argument: json output cannot be combined with stdin.
-        args: ['--output-format', 'json', '--json-schema', JSON.stringify(schema), '--mode', 'plan', '--sandbox',
+        args: ['--output-format', 'json', '--json-schema', JSON.stringify(schema), '--sandbox',
           '--disable-slash-commands', '--settings', JSON.stringify(ANTIGRAVITY_SETTINGS), '--model', model!, '--print', prompt],
         input: '',
       }
@@ -183,6 +186,7 @@ export class NativeParticipant implements Participant {
       await mkdir(dirs.control, { mode: 0o700 })
       const { args, input } = await this.#adapter.invoke(prompt, schema, dirs, this.#options.model)
       const run = await this.#run(path, args, input, dirs.cwd, this.#options.timeoutMs ?? 10 * 60_000, signal)
+      await this.#options.observe?.(run)
       // Client text only selects a fixed reason; it is never passed on.
       if (run.code !== 0) throw new ParticipantError(REASONS[classify(run.stdout + ' ' + run.stderr) as 'quota' | 'auth' | 'failed'])
       try {

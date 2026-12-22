@@ -1,4 +1,4 @@
-import { readFile } from 'node:fs/promises'
+import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { parseArgs } from 'node:util'
 import { quotaBilling, readConfirmation } from './codex-billing.ts'
@@ -31,10 +31,16 @@ interface Entry {
 
 const file = resolve(values.config)
 const config = JSON.parse(await readFile(file, 'utf8')) as { participants: Entry[] }
+const rawDir = resolve('.bridge/raw')
 const participants = config.participants.map(({ id, client, executable, model, confirmationFile, billing }) => {
   if (client !== 'codex' && client !== 'claude' && client !== 'antigravity') throw new Error('Unknown client: ' + client)
   return new NativeParticipant(client, {
-    id, executable, ...(model ? { model } : {}),
+    id, executable,
+    observe: async run => {
+      await mkdir(rawDir, { recursive: true, mode: 0o700 })
+      await writeFile(join(rawDir, Date.now() + '-' + client + '.json'), JSON.stringify(run, null, 2), { mode: 0o600 })
+    },
+    ...(model ? { model } : {}),
     billing: client === 'codex'
       ? quotaBilling({ confirmation: async () => confirmationFile ? readConfirmation(resolve(confirmationFile)) : undefined })
       : statedBilling(billing),

@@ -76,7 +76,7 @@ test('tools are off or denied for each client', async t => {
   for (const rule of ['command(*)', 'read_file(*)', 'write_file(*)', 'read_url(*)', 'mcp(*)']) assert.ok(settings.permissions.deny.includes(rule), rule)
   assert.equal(agy[agy.indexOf('--model') + 1], 'gemini-test')
   const codex = await args('codex')
-  for (const flag of ['--ephemeral', '--ignore-user-config', 'web_search="disabled"', 'mcp_servers={}']) assert.ok(codex.includes(flag), flag)
+  for (const flag of ['--ephemeral', '--ignore-user-config', 'web_search="disabled"', 'mcp_servers={}', 'features.apps=false', 'features.plugins=false']) assert.ok(codex.includes(flag), flag)
 })
 
 test('a codex answer that used a tool is refused', async t => {
