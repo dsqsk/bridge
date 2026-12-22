@@ -1,0 +1,10 @@
+{
+  "participants": [
+    { "id": "codex", "client": "codex", "executable": "/absolute/path/to/codex",
+      "confirmationFile": ".bridge/b06/confirmation.json" },
+    { "id": "claude", "client": "claude", "executable": "/absolute/path/to/claude",
+      "billing": { "version": "0.0.0", "confirmedAt": "1970-01-01T00:00:00Z" } },
+    { "id": "gemini", "client": "antigravity", "executable": "/absolute/path/to/agy", "model": "gemini-4-neon-high",
+      "billing": { "version": "0.0.0", "confirmedAt": "1970-01-01T00:00:00Z" } }
+  ]
+}

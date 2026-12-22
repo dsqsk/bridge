@@ -437,7 +437,7 @@ export function prompt(work: Work, manifest: Manifest): string | undefined {
   return text.length > LIMITS.promptChars ? undefined : text
 }
 
-interface Run {
+export interface Run {
   readonly code: number | null
   readonly stdout: string
   readonly stderr: string
@@ -462,7 +462,7 @@ interface ExecOptions {
 // exits, the rest of its group is killed at once; if its output is still held open after
 // the grace period (a process that left the group), the pipes are dropped and the run is
 // marked lingering. The promise settles only after the client has exited.
-function execute(command: string, args: readonly string[], options: ExecOptions): Promise<Run> {
+export function execute(command: string, args: readonly string[], options: ExecOptions): Promise<Run> {
   return new Promise((resolvePromise, reject) => {
     const child = spawn(command, args, {
       cwd: options.cwd, env: { ...options.env }, shell: false, detached: true, stdio: ['pipe', 'pipe', 'pipe'],
@@ -659,7 +659,7 @@ function review(message: string, lines: ReadonlyMap<string, number>, snapshot: s
 
 // Client error formats for quota and auth are not verified against a real run yet: matching
 // is deliberately broad, and anything unmatched is still a generic failure.
-function classify(text: string): keyof typeof REASONS {
+export function classify(text: string): keyof typeof REASONS {
   if (/usage limit|rate limit|quota|credits|insufficient|429|too many requests/i.test(text)) return 'quota'
   if (/unauthori[sz]ed|401|not logged in|login|authenticat/i.test(text)) return 'auth'
   return 'failed'
