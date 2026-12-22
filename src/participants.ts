@@ -59,7 +59,8 @@ const ADAPTERS: Readonly<Record<Family, Adapter>> = {
       let message: unknown
       const events = stdout.trimEnd().split('\n').map(line => record(JSON.parse(line)))
       for (const event of events) {
-        if (event['type'] === 'turn.failed' || event['type'] === 'error') throw new Error('failed')
+        // An 'error' event alone may be a reconnect; whether the turn completed decides below.
+        if (event['type'] === 'turn.failed') throw new Error('failed')
         if (event['item'] === undefined) continue
         const item = record(event['item'])
         // A discussion needs no tools: any other item means the client did something else.

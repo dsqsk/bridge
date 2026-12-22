@@ -130,3 +130,10 @@ test('a dropped connection in the free checks is tried again, at most three time
   assert.deepEqual(await billing(['may-charge', 'no-extra-charges']), [false, 1], 'a clear no is final')
   assert.deepEqual(await billing(['exhausted', 'no-extra-charges']), [false, 1])
 })
+
+test('codex: a reconnect during a completed turn is no failure, an unfinished turn is', async t => {
+  const reconnected = await setup(t, 'codex', { reconnect: true })
+  assert.deepEqual(await reconnected.participant.ask('q', SCHEMA, live()), { ok: true })
+  const cutOff = await setup(t, 'codex', { reconnect: true, cutOff: true })
+  await assert.rejects(cutOff.participant.ask('q', SCHEMA, live()), fails(/无法解析/))
+})

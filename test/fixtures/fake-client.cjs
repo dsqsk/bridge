@@ -35,9 +35,10 @@ if (args[0] === '--version') {
   else if (family === 'codex') {
     out(JSON.stringify({ type: 'thread.started' }))
     out(JSON.stringify({ type: 'turn.started' }))
+    if (scenario.reconnect) out(JSON.stringify({ type: 'error', message: 'Reconnecting... 2/5' }))
     if (scenario.tool) out(JSON.stringify({ type: 'item.completed', item: { id: '1', type: 'command_execution' } }))
     out(JSON.stringify({ type: 'item.completed', item: { id: '2', type: 'agent_message', text: JSON.stringify(scenario.answer) } }))
-    out(JSON.stringify({ type: 'turn.completed' }))
+    if (!scenario.cutOff) out(JSON.stringify({ type: 'turn.completed' }))
   } else if (family === 'claude') {
     out(JSON.stringify({ type: 'result', subtype: 'success', is_error: false, result: '', structured_output: scenario.answer }))
   } else {
