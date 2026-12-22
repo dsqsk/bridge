@@ -5,18 +5,21 @@ import { quotaBilling, readConfirmation } from './codex-billing.ts'
 import { discuss } from './discuss.ts'
 import { NativeParticipant, statedBilling, type Family } from './participants.ts'
 
-// npm run discuss -- [--config file] [--live] "question"
+// npm run discuss -- [--config file] [--live] [--review material.txt] "question"
+// --review appends the file to the question and asks for defects in it.
 // Without --live it only checks clients, login and billing and shows what would be called.
 
 const { values, positionals } = parseArgs({
   allowPositionals: true,
-  options: { config: { type: 'string', default: '.bridge/discuss.json' }, live: { type: 'boolean', default: false } },
+  options: { config: { type: 'string', default: '.bridge/discuss.json' }, live: { type: 'boolean', default: false }, review: { type: 'string' } },
 })
-const question = positionals.join(' ').trim()
-if (!question) {
+const task = positionals.join(' ').trim()
+if (!task) {
   console.error('用法：npm run discuss -- [--config 文件] [--live] "问题"')
   process.exit(2)
 }
+
+const question = values.review ? task + '\n\n' + await readFile(resolve(values.review), 'utf8') : task
 
 interface Entry {
   readonly id: string
@@ -59,7 +62,7 @@ if (!values.live) {
   console.log('加上 --live 后，每个可用的参与者最多被调用 2 次，合计最多 ' + participants.length * 2 + ' 次。')
 } else {
   const { discussion, directory } = await discuss({
-    question, participants, outputDir: resolve('.bridge/discussions'), signal: stop.signal,
+    question, kind: values.review ? 'review' : 'question', participants, outputDir: resolve('.bridge/discussions'), signal: stop.signal,
   })
   console.log(await readFile(join(directory, 'report.md'), 'utf8'))
   console.log('记录：' + directory)

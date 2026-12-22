@@ -7,6 +7,7 @@
   "scripts": {
     "demo": "node --experimental-strip-types examples/review.ts && node --experimental-strip-types examples/runtime.ts && node --experimental-strip-types examples/discuss.ts",
     "discuss": "node --experimental-strip-types src/discuss-cli.ts",
+    "experiment": "node --experimental-strip-types src/experiment-cli.ts",
     "test": "node --experimental-strip-types --test test/*.test.ts",
     "check": "tsc --noEmit && npm test"
   },

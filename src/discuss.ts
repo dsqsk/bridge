@@ -3,7 +3,7 @@ import { mkdir, rename, writeFile } from 'node:fs/promises'
 import { isAbsolute, join } from 'node:path'
 import {
   CRITIQUE_SCHEMA, DISCUSSION_LIMITS, ParticipantError, PROPOSAL_SCHEMA, claimIds, critiquePrompt, label, outcomes,
-  parseCritique, parseProposal, proposalPrompt, type Critique, type Participant, type Proposal,
+  parseCritique, parseProposal, proposalPrompt, type Critique, type Kind, type Participant, type Proposal,
 } from './core/discussion.ts'
 
 // Runs one discussion: every participant is asked at most twice, never again after a
@@ -25,6 +25,7 @@ export interface Seat {
 
 export interface Discussion {
   readonly id: string
+  readonly kind: Kind
   readonly question: string
   readonly startedAt: string
   // running after a crash means the outcome of the last calls is unknown; nothing resumes it.
@@ -35,6 +36,7 @@ export interface Discussion {
 
 export interface DiscussOptions {
   readonly question: string
+  readonly kind?: Kind
   readonly participants: readonly Participant[]
   // Absolute directory; each discussion gets its own subdirectory.
   readonly outputDir: string
@@ -45,8 +47,9 @@ export interface DiscussOptions {
 export async function discuss(options: DiscussOptions): Promise<{ discussion: Discussion, directory: string }> {
   const { participants } = options
   const question = options.question.trim()
+  const kind = options.kind ?? 'question'
   const signal = options.signal ?? new AbortController().signal
-  if (!question || question.length > DISCUSSION_LIMITS.questionChars) throw new Error('Question empty or too long')
+  if (!question || question.length > DISCUSSION_LIMITS[kind === 'review' ? 'reviewChars' : 'questionChars']) throw new Error('Question empty or too long')
   if (participants.length < 2 || participants.length > DISCUSSION_LIMITS.participants) throw new Error('Need 2 to 5 participants')
   for (const key of ['id', 'family'] as const) {
     if (new Set(participants.map(item => item[key])).size !== participants.length) throw new Error('Participants must differ in ' + key)
@@ -59,7 +62,7 @@ export async function discuss(options: DiscussOptions): Promise<{ discussion: Di
   const directory = join(options.outputDir, id)
   await mkdir(directory, { recursive: true, mode: 0o700 })
   const seats: Seat[] = participants.map((participant, i) => ({ name: label(i), participant: participant.id }))
-  const discussion: Discussion = { id, question, startedAt, status: 'running', seats, failures: [] }
+  const discussion: Discussion = { id, kind, question, startedAt, status: 'running', seats, failures: [] }
   // Saves run one after another: answers arrive in parallel.
   let saving: Promise<void> = Promise.resolve()
   const save = () => (saving = saving.then(() => replace(join(directory, 'discussion.json'), JSON.stringify(discussion, null, 2) + '\n')))
@@ -98,7 +101,7 @@ export async function discuss(options: DiscussOptions): Promise<{ discussion: Di
   if (ready.length < 2) return finish('failed')
 
   await round('propose', ready, async i => {
-    seats[i]!.proposal = parseProposal(await participants[i]!.ask(proposalPrompt(question), PROPOSAL_SCHEMA, signal))
+    seats[i]!.proposal = parseProposal(await participants[i]!.ask(proposalPrompt(question, kind), PROPOSAL_SCHEMA, signal), kind)
   })
   if (signal.aborted) return finish('cancelled')
   const speaking = seats.flatMap((seat, i) => seat.proposal ? [{ i, name: seat.name, proposal: seat.proposal }] : [])
