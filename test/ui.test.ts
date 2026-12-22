@@ -9,6 +9,7 @@ import { join } from 'node:path'
 import { PROPOSAL_SCHEMA, type Kind, type Participant } from '../src/core/discussion.ts'
 import { discuss } from '../src/discuss.ts'
 import { blindSheet, compare, readMarks } from '../src/experiment.ts'
+import type { Launcher } from '../src/next.ts'
 import { createUi } from '../src/ui.ts'
 
 function mock(id: string, stance: string): Participant {
@@ -22,10 +23,10 @@ function mock(id: string, stance: string): Participant {
   }
 }
 
-async function setup(t: TestContext, kind: Kind = 'question') {
+async function setup(t: TestContext, kind: Kind = 'question', launcher?: Launcher) {
   const dir = await mkdtemp(join(tmpdir(), 'bridge-ui-test-'))
   const { discussion, directory } = await discuss({ question: '要不要加缓存？', kind, outputDir: dir, participants: [mock('甲', 'disagree'), mock('乙', 'agree')] })
-  const server = createUi(dir)
+  const server = createUi(dir, launcher)
   server.listen(0, '127.0.0.1')
   await once(server, 'listening')
   const origin = 'http://127.0.0.1:' + (server.address() as AddressInfo).port
@@ -190,4 +191,92 @@ test('a record from before reviews existed is read as a question', async t => {
   assert.equal(kind, 'question')
   await writeFile(file, JSON.stringify(old))
   assert.equal((await get('/api/discussions/' + id)).body.kind, 'question')
+})
+
+// A launcher that runs a mock discussion into the same folder, and counts its runs.
+function follow() {
+  const state = { dir: '', runs: 0, checks: 0, last: Promise.resolve() as Promise<unknown>, crash: false, gate: Promise.resolve() }
+  const launcher: Launcher = {
+    async check() { state.checks++; return [{ id: '甲', ready: true, reason: '' }, { id: '乙', ready: false, reason: '未登录' }] },
+    run(question) {
+      state.runs++
+      const work = async () => {
+        await state.gate
+        if (state.crash) throw new Error('x')
+        await discuss({ question, outputDir: state.dir, participants: [mock('甲', 'agree'), mock('乙', 'agree')] })
+      }
+      const running = work()
+      state.last = running.catch(() => {})
+      return running
+    },
+  }
+  return { state, launcher }
+}
+
+test('a decision becomes a task, and only a confirmation runs it, once', async t => {
+  const { state, launcher } = follow()
+  const { dir, id, get, put } = await setup(t, 'question', launcher)
+  state.dir = dir
+  assert.equal((await put(id, '{"decidedAt":"x"}', undefined, 'run')).status, 409)
+  await put(id, JSON.stringify({ choice: 'B', note: '先做小的' }))
+  const { body } = await get('/api/discussions/' + id)
+  assert.match(body.next.question, /乙 的最终结论/)
+  assert.match(body.next.question, /先做小的/)
+  assert.equal(body.next.run, undefined)
+  const checked = await (await put(id, '{}', undefined, 'check')).json() as any
+  assert.equal(checked.participants[1].reason, '未登录')
+  assert.equal(state.runs, 0)
+
+  const confirm = (decidedAt = body.decision.decidedAt, from?: string) => put(id, JSON.stringify({ decidedAt }), from, 'run')
+  assert.equal((await confirm('2020-01-01T00:00:00.000Z')).status, 409)
+  assert.equal((await confirm(undefined, 'https://example.com')).status, 403)
+  assert.equal(state.runs, 0)
+  let open = () => {}
+  state.gate = new Promise(done => { open = done })
+  const codes = (await Promise.all([confirm(), confirm()])).map(item => item.status).sort()
+  assert.deepEqual(codes, [200, 409])
+  assert.equal((await get('/api/discussions/' + id)).body.next.run.status, 'starting')
+  open()
+  await state.last
+  const { run } = (await get('/api/discussions/' + id)).body.next
+  assert.equal(run.status, 'complete')
+  assert.equal((await get('/api/discussions/' + run.discussion)).body.question, body.next.question)
+  assert.equal((await confirm()).status, 409)
+  assert.equal(state.runs, 1)
+  // A new decision is a new task that has not run.
+  await put(id, JSON.stringify({ choice: 'A', note: '' }))
+  assert.equal((await get('/api/discussions/' + id)).body.next.run, undefined)
+})
+
+test('a run that never started is reported and may be confirmed again, never by itself', async t => {
+  const { state, launcher } = follow()
+  const { dir, id, get, put } = await setup(t, 'question', launcher)
+  Object.assign(state, { dir, crash: true })
+  await put(id, JSON.stringify({ choice: 'A', note: '' }))
+  const { decidedAt } = (await get('/api/discussions/' + id)).body.decision
+  assert.equal((await put(id, JSON.stringify({ decidedAt }), undefined, 'run')).status, 200)
+  await state.last
+  assert.equal((await get('/api/discussions/' + id)).body.next.run.status, 'not-started')
+  assert.equal(state.runs, 1)
+  state.crash = false
+  assert.equal((await put(id, JSON.stringify({ decidedAt }), undefined, 'run')).status, 200)
+  await state.last
+  assert.equal((await get('/api/discussions/' + id)).body.next.run.status, 'complete')
+})
+
+test('refuses to run beside another live discussion, or without a launcher', async t => {
+  const { state, launcher } = follow()
+  const { dir, id, get, put } = await setup(t, 'question', launcher)
+  await put(id, JSON.stringify({ choice: 'A', note: '' }))
+  const { decidedAt } = (await get('/api/discussions/' + id)).body.decision
+  const other = '2026-01-01-00-00-00-bbbbbbbb'
+  await mkdir(join(dir, other))
+  await writeFile(join(dir, other, 'discussion.json'), JSON.stringify({ id: other, kind: 'question', question: 'q', startedAt: '2026-01-01T00:00:00.000Z', status: 'running', seats: [], failures: [] }))
+  assert.equal((await put(id, JSON.stringify({ decidedAt }), undefined, 'run')).status, 409)
+  assert.equal(state.runs, 0)
+  const plain = await setup(t)
+  await plain.put(plain.id, JSON.stringify({ choice: 'A', note: '' }))
+  const { body } = await plain.get('/api/discussions/' + plain.id)
+  assert.equal(body.next.runnable, false)
+  assert.equal((await plain.put(plain.id, JSON.stringify({ decidedAt: body.decision.decidedAt }), undefined, 'run')).status, 409)
 })

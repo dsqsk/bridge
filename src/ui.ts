@@ -3,13 +3,15 @@ import { lstat, readFile, readdir, rename, writeFile } from 'node:fs/promises'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import { join } from 'node:path'
 import {
-  claimIds, outcomes, parseCritique, parseProposal, type ClaimOutcome, type Critique, type Kind, type Proposal, type Voice,
+  ParticipantError, claimIds, outcomes, parseCritique, parseProposal, type ClaimOutcome, type Critique, type Kind, type Proposal, type Voice,
 } from './core/discussion.ts'
 import type { Discussion, Failure } from './discuss.ts'
+import { nextTask, type Launcher, type NextTask } from './next.ts'
 import { blindSheet, compare, readMarks, type Comparison } from './experiment.ts'
 
-// Local page over the saved discussions. It reads records and stores what the user decides;
-// it never starts a discussion, so opening or refreshing it cannot spend quota.
+// Local page over the saved discussions. It reads records and stores what the user decides.
+// Only an explicit confirmation of the task made from a decision starts a discussion;
+// opening, refreshing, deciding and checking never spend quota.
 //
 // Reviews are scored blind. Until the score sheet is complete, authors, stances and
 // conclusions are left out of the response itself, not just hidden by the page.
@@ -19,6 +21,21 @@ export interface Decision {
   readonly choice: string
   readonly note: string
   readonly decidedAt: string
+}
+
+// One confirmed run of the follow-up. Bound to the decision it was made from, so a changed
+// decision gets a new task and a repeated click does not get a second run.
+interface Confirmation {
+  readonly decidedAt: string
+  readonly confirmedAt: string
+  readonly question: string
+}
+
+export interface NextView extends NextTask {
+  // Whether this page can start the follow-up at all.
+  readonly runnable: boolean
+  // starting: confirmed, no record yet. not-started: the process ended without a record.
+  readonly run?: { readonly confirmedAt: string, readonly status: 'starting' | 'not-started' | 'interrupted' | Discussion['status'], readonly discussion?: string }
 }
 
 export interface Summary {
@@ -46,6 +63,8 @@ export interface DiscussionView extends Summary {
   readonly failures: readonly Failure[]
   readonly outcomes: readonly ClaimOutcome[]
   readonly decision?: Decision
+  // Null when the decision gives no direction to act on.
+  readonly next?: NextView | null
   readonly blind: boolean
   // Shuffled findings to score, present only while blind and complete.
   readonly findings?: readonly { readonly key: string, readonly text: string, readonly basis: string }[]
@@ -56,6 +75,8 @@ const ID = /^\d{4}-\d{2}-\d{2}-\d{2}-\d{2}-\d{2}-[0-9a-f]{8}$/
 const STATUSES: readonly string[] = ['running', 'complete', 'partial', 'failed', 'cancelled']
 const NOTE_CHARS = 4000
 const BODY_BYTES = 32_768
+// One answer may take 10 minutes: a running record left alone for longer belongs to a dead process.
+const STALE_MS = 15 * 60_000
 
 class RequestError extends Error {
   readonly code: number
@@ -207,20 +228,99 @@ export async function saveDecision(dir: string, id: string, value: unknown, now 
   return decision
 }
 
+async function readConfirmation(directory: string): Promise<Confirmation | undefined> {
+  const body = await readFile(join(directory, 'next.json'), 'utf8').catch((error: NodeJS.ErrnoException) => {
+    if (error.code === 'ENOENT') return undefined
+    throw error
+  })
+  return body === undefined ? undefined : JSON.parse(body) as Confirmation
+}
+
+const stale = (view: DiscussionView) => Date.now() - Date.parse(view.updatedAt) > STALE_MS
+
+// Starts follow-ups for one page. At most one discussion runs at a time.
+class Runner {
+  readonly dir: string
+  readonly launcher: Launcher | undefined
+  private active: string | undefined
+
+  constructor(dir: string, launcher: Launcher | undefined) {
+    this.dir = dir
+    this.launcher = launcher
+  }
+
+  async view(id: string): Promise<DiscussionView> {
+    const view = await readDiscussion(this.dir, id)
+    if (!view.decision) return view
+    const task = nextTask({ ...view, decision: view.decision })
+    if (!task) return { ...view, next: null }
+    const saved = await readConfirmation(join(this.dir, id))
+    const run = saved?.decidedAt === view.decision.decidedAt ? await this.state(id, saved) : undefined
+    return { ...view, next: { ...task, runnable: this.launcher !== undefined, ...(run ? { run } : {}) } }
+  }
+
+  private async state(id: string, { confirmedAt, question }: Confirmation): Promise<NonNullable<NextView['run']>> {
+    // The follow-up names its own record; it is found by its question and start time.
+    const from = Math.floor(Date.parse(confirmedAt) / 1000) * 1000
+    const started = (await listDiscussions(this.dir)).discussions
+      .find(item => item.id !== id && item.question === question && Date.parse(item.startedAt) >= from)
+    if (!started) return { confirmedAt, status: this.active === id ? 'starting' : 'not-started' }
+    const status = started.status === 'running' && stale(await readDiscussion(this.dir, started.id)) ? 'interrupted' : started.status
+    return { confirmedAt, status, discussion: started.id }
+  }
+
+  async check() {
+    if (!this.launcher) throw new RequestError(409, '这个目录的记录不能从网页执行')
+    try {
+      return { participants: await this.launcher.check() }
+    } catch (error) {
+      throw new RequestError(502, error instanceof ParticipantError ? error.message : '检查没有完成')
+    }
+  }
+
+  async confirm(id: string, value: unknown): Promise<void> {
+    if (!this.launcher) throw new RequestError(409, '这个目录的记录不能从网页执行')
+    if (this.active) throw new RequestError(409, '另一场讨论正在进行，请等它结束')
+    // Taken before the first await, so two clicks cannot both pass.
+    this.active = id
+    let started = false
+    try {
+      const view = await this.view(id)
+      if (!view.decision || !view.next) throw new RequestError(409, '还没有可以执行的下一步')
+      // The user confirms the task they saw, not one made from a decision changed meanwhile.
+      if ((value as { decidedAt?: unknown } | null)?.decidedAt !== view.decision.decidedAt) throw new RequestError(409, '决定已经改变，请重新确认')
+      const last = view.next.run?.status
+      if (last === 'complete' || last === 'partial') throw new RequestError(409, '这一步已经执行过')
+      for (const item of (await listDiscussions(this.dir)).discussions) {
+        if (item.status === 'running' && !stale(await readDiscussion(this.dir, item.id))) throw new RequestError(409, '另一场讨论正在进行，请等它结束')
+      }
+      const confirmation: Confirmation = { decidedAt: view.decision.decidedAt, confirmedAt: new Date().toISOString(), question: view.next.question }
+      await replace(join(this.dir, id, 'next.json'), JSON.stringify(confirmation, null, 2) + '\n')
+      started = true
+      // The result shows up as a new record; an error leaves none, which the state reports.
+      this.launcher.run(view.next.question).catch(() => {}).finally(() => { this.active = undefined })
+    } finally {
+      if (!started) this.active = undefined
+    }
+  }
+}
+
 const ASSETS: Record<string, readonly [string, string]> = {
   '/': ['index.html', 'text/html'], '/app.js': ['app.js', 'text/javascript'], '/style.css': ['style.css', 'text/css'],
 }
 
-export function createUi(dir: string): Server {
+export function createUi(dir: string, launcher?: Launcher): Server {
+  const runner = new Runner(dir, launcher)
   return createServer((request, response) => {
-    handle(dir, request, response).catch((error: unknown) => {
+    handle(runner, request, response).catch((error: unknown) => {
       const known = error instanceof RequestError
       send(response, known ? error.code : 500, 'application/json', JSON.stringify({ error: known ? error.message : '本机服务出错' }))
     })
   })
 }
 
-async function handle(dir: string, request: IncomingMessage, response: ServerResponse) {
+async function handle(runner: Runner, request: IncomingMessage, response: ServerResponse) {
+  const { dir } = runner
   // Any website can reach a local port; a rebound domain still sends its own Host.
   const host = request.headers.host ?? ''
   if (!/^(127\.0\.0\.1|localhost):\d+$/.test(host)) throw new RequestError(403, '只能从本机打开')
@@ -232,9 +332,9 @@ async function handle(dir: string, request: IncomingMessage, response: ServerRes
     if (asset) return send(response, 200, asset[1], await readFile(new URL('./ui/' + asset[0], import.meta.url)))
     if (path === '/api/discussions') return json(await listDiscussions(dir))
     const id = /^\/api\/discussions\/([\w-]+)$/.exec(path)?.[1]
-    if (id) return json(await readDiscussion(dir, id))
+    if (id) return json(await runner.view(id))
   }
-  const target = /^\/api\/discussions\/([\w-]+)\/(decision|score)$/.exec(path)
+  const target = /^\/api\/discussions\/([\w-]+)\/(decision|score|check|run)$/.exec(path)
   if (request.method === 'PUT' && target) {
     if (request.headers.origin !== 'http://' + host) throw new RequestError(403, '只能从 Bridge 页面提交')
     let value: unknown
@@ -244,8 +344,10 @@ async function handle(dir: string, request: IncomingMessage, response: ServerRes
       throw error instanceof RequestError ? error : new RequestError(400, '请求格式不对')
     }
     const id = target[1]!
-    await (target[2] === 'score' ? saveScore(dir, id, value) : saveDecision(dir, id, value))
-    return json(await readDiscussion(dir, id))
+    if (target[2] === 'check') return json(await runner.check())
+    if (target[2] === 'run') await runner.confirm(id, value)
+    else await (target[2] === 'score' ? saveScore(dir, id, value) : saveDecision(dir, id, value))
+    return json(await runner.view(id))
   }
   throw new RequestError(404, '没有这个页面')
 }

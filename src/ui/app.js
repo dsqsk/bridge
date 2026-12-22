@@ -3,7 +3,7 @@
 const STATUS = { running: '进行中', complete: '已完成', partial: '有人缺席', failed: '未形成讨论', cancelled: '已取消' }
 const STANCE = { agree: '同意', disagree: '反对', unsure: '不确定' }
 const MARK = { agree: '✓', disagree: '✕', unsure: '?' }
-const STALE_MS = 10 * 60_000
+const STALE_MS = 15 * 60_000
 
 const main = document.getElementById('main')
 const list = document.getElementById('list')
@@ -11,6 +11,8 @@ const notice = document.getElementById('notice')
 
 const drafts = new Map()   // id -> { choice, note }: unsaved input survives a refresh
 const opened = new Set()   // keys of expanded parts, for the same reason
+const checks = new Map()   // id + decision time -> result of the free check before a run
+let shown                  // the view on screen
 let seenList = ''
 let seenView = ''
 
@@ -80,6 +82,7 @@ function renderList({ discussions, unreadable }) {
 }
 
 function renderView(view) {
+  shown = view
   const { title, background } = split(view)
   const stale = view.status === 'running' && Date.now() - Date.parse(view.updatedAt) > STALE_MS
   const review = view.kind === 'review'
@@ -99,6 +102,7 @@ function renderView(view) {
     view.comparison && compared(view),
     review && settled && view.status !== 'complete' && el('p', { class: 'warn' }, '这次审阅没有完整结束，不能计入对照实验。是否补做由你决定。'),
     !review && settled && voices.length > 0 && decide(view, voices),
+    view.decision && nextStep(view),
     !review && settled && !voices.length && el('p', { class: 'quiet' }, '没有收到任何回答，所以没有需要你决定的内容。'),
     settled && view.outcomes.length > 0 && map(view, voices),
     settled && group('disputed', '分歧', '至少有一方明确反对。', count('disputed'), view, true),
@@ -243,6 +247,7 @@ function decide(view, voices) {
       drafts.delete(view.id)
       say('决定已记录')
       await refresh()
+      document.getElementById('next')?.scrollIntoView({ block: 'center' })
     } catch (error) {
       say('没有保存：' + error.message)
       button.disabled = false
@@ -261,7 +266,77 @@ function decide(view, voices) {
       })),
       radio('none', el('span', {}, '都不采纳，我有别的想法')),
       el('label', { for: 'note', class: 'note-label' }, '备注（可不填）'), note,
-      el('div', { class: 'actions' }, button, el('span', { class: 'quiet' }, '只保存在本机，不会触发任何模型调用。'))))
+      el('div', { class: 'actions' }, button, el('span', { class: 'quiet' }, '保存后会生成下一步，不会直接执行。'))))
+}
+
+const RUN = {
+  starting: '正在启动，先检查各个客户端。', running: '讨论正在进行。', complete: '讨论已完成，等你看结果。', partial: '讨论已结束，但有人缺席。',
+  failed: '没有形成讨论。', cancelled: '讨论被取消。', interrupted: '讨论可能已经中断，用掉了多少次调用无法确定。',
+  'not-started': '没有启动成功，没有产生讨论记录。',
+}
+
+// What follows from the saved decision, split by what Bridge can really do today.
+function nextStep(view) {
+  const { next } = view
+  if (next === undefined) return el('p', { class: 'warn' }, '界面已更新。关掉 Bridge 的终端窗口，重新双击 open-bridge.command，就能看到下一步。')
+  if (next === null) return el('section', { id: 'next' }, el('h2', {}, '下一步'),
+    el('p', {}, '你没有采纳任何结论。在备注里写下你想要的方向并更新决定，就会生成下一步。'))
+  const copy = async () => {
+    try { await navigator.clipboard.writeText(next.brief); say('任务说明已复制') } catch { say('没有复制成功，请展开后手动选择文字') }
+  }
+  return el('section', { id: 'next' }, el('h2', {}, '下一步'),
+    el('p', { class: 'quiet' }, '按你的决定自动生成，没有调用模型。改了决定，这里会跟着变。'),
+    el('div', { class: 'steps' },
+      el('div', {}, el('h3', {}, '再讨论一轮，定出具体的第一步'),
+        el('p', { class: 'can' }, '可以在这里执行'),
+        el('p', {}, '几位参与者按你选的方向，讨论改动范围和验收标准。'),
+        more('follow-up', '查看要发出的问题', el('p', { class: 'text' }, next.question)),
+        launch(view)),
+      el('div', {}, el('h3', {}, '交给 Agent 动手做'),
+        el('p', { class: 'cannot' }, '还不能自动执行'),
+        el('p', {}, 'Bridge 还没有做好自动改代码的权限隔离。你可以复制任务说明，自己交给一个 Agent。'),
+        more('brief', '查看任务说明', el('p', { class: 'text' }, next.brief)),
+        el('div', { class: 'actions' }, el('button', { type: 'button', class: 'second', onclick: copy }, '复制任务说明')))))
+}
+
+function launch(view) {
+  const { run, runnable } = view.next
+  const state = run && el('p', { class: 'run' }, RUN[run.status], ' ', run.discussion && el('a', { href: '#' + run.discussion }, '打开这场讨论'))
+  if (run && ['starting', 'running', 'complete', 'partial'].includes(run.status)) return state
+  if (!runnable) return el('p', { class: 'quiet' }, '这个目录的记录不能从网页执行。')
+  const key = view.id + view.decision.decidedAt
+  const known = checks.get(key)
+  const call = (action, body, done) => async event => {
+    if (action === 'run' && drafts.has(view.id)) return say('你改了选择还没保存，请先更新决定')
+    const button = event.target
+    const label = button.textContent
+    button.disabled = true
+    if (action === 'check') button.textContent = '正在检查…'
+    try {
+      done(JSON.parse(await api('/api/discussions/' + view.id + '/' + action, {
+        method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+      })))
+    } catch (error) {
+      say('没有执行：' + error.message)
+      button.disabled = false
+      button.textContent = label
+    }
+  }
+  const check = el('button', { type: 'button', class: 'second', onclick: call('check', {}, result => {
+    checks.set(key, result.participants)
+    if (shown?.id === view.id) renderView(shown)
+  }) }, known ? '重新检查' : '检查能否执行')
+  const ready = known?.filter(item => item.ready).length ?? 0
+  return el('div', {}, state,
+    known && el('ul', { class: 'checks' }, known.map(item => el('li', {}, item.id + (item.ready ? '：可用' : '：不可用，' + item.reason)))),
+    known && ready < 2 && el('p', {}, '至少要有 2 家可用才能讨论，现在不能执行。'),
+    el('div', { class: 'actions' },
+      ready >= 2 && el('button', { type: 'button', class: 'go', onclick: call('run', { decidedAt: view.decision.decidedAt }, () => {
+        checks.delete(key)
+        say('已开始执行')
+        refresh()
+      }) }, '确认执行，最多调用 ' + known.length * 2 + ' 次'), check),
+    el('p', { class: 'quiet' }, ready >= 2 ? '确认后会消耗订阅额度，失败不会自动重试。' : '检查不调用模型，不消耗额度。'))
 }
 
 // Every claim against every participant: where the objections cluster shows before reading.

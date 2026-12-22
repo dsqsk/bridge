@@ -51,7 +51,15 @@ details > .text { padding: .5rem 0; }
 .note-label { display: block; margin-top: 1.25rem; font-size: .875rem; }
 textarea { width: 100%; max-width: 44rem; padding: .5rem .75rem; font: inherit; color: inherit; background: transparent; border: 1px solid var(--soft); border-radius: 6px; resize: vertical; }
 .actions { display: flex; flex-wrap: wrap; gap: .5rem 1rem; align-items: center; margin-top: .75rem; }
-button[type=submit] { padding: .5rem 1.25rem; font: inherit; font-weight: 600; color: var(--on-steel); background: var(--steel); border: 0; border-radius: 6px; cursor: pointer; }
+button[type=submit], .go { padding: .5rem 1.25rem; font: inherit; font-weight: 600; color: var(--on-steel); background: var(--steel); border: 0; border-radius: 6px; cursor: pointer; }
+button.second { padding: .45rem 1rem; font: inherit; color: var(--steel); background: transparent; border: 1px solid var(--steel); border-radius: 6px; cursor: pointer; }
+.steps { display: grid; grid-template-columns: repeat(auto-fit, minmax(17rem, 1fr)); gap: 1.5rem 3rem; }
+.can, .cannot { font-size: .875rem; font-weight: 600; }
+.can { color: var(--for); } .cannot { color: var(--unsure); }
+.steps .text { max-height: 20rem; overflow-y: auto; font-size: .9375rem; }
+.checks { margin: .75rem 0 0; padding-left: 1.25rem; }
+.run { font-weight: 600; }
+main a { color: var(--steel); }
 button:disabled { opacity: .45; cursor: default; }
 
 .findings { padding-left: 1.75rem; margin: 1.25rem 0; }
