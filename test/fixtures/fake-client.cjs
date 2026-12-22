@@ -13,7 +13,10 @@ const { family } = scenario
 if (args[0] === '--version') {
   out({ codex: 'codex-cli 1.0.0', claude: '1.0.0 (Claude Code)', antigravity: '1.0.0' }[family])
 } else if (args[0] === 'login' || args[0] === 'auth') {
-  if (scenario.login !== undefined) out(scenario.login)
+  const log = path.join(home, 'logins')
+  fs.appendFileSync(log, 'x')
+  if (fs.statSync(log).size <= (scenario.loginDrops ?? 0)) process.exitCode = 1
+  else if (scenario.login !== undefined) out(scenario.login)
   else out({
     codex: 'Logged in using ChatGPT',
     claude: JSON.stringify({ loggedIn: true, authMethod: 'claude.ai', apiProvider: 'firstParty' }),

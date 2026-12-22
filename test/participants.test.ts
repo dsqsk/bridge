@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import { chmod, copyFile, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
+import type { BillingStatus } from '../src/codex.ts'
 import { ParticipantError } from '../src/core/discussion.ts'
 import { NativeParticipant, statedBilling, type Family, type NativeOptions } from '../src/participants.ts'
 
@@ -104,4 +105,28 @@ test('cancelling ends a running client', async t => {
   const stop = new AbortController()
   setTimeout(() => stop.abort(), 500)
   await assert.rejects(participant.ask('q', SCHEMA, stop.signal), { name: 'AbortError' })
+})
+
+test('a dropped connection in the free checks is tried again, at most three times', async t => {
+  const twice = await setup(t, 'antigravity', { loginDrops: 2 })
+  await twice.participant.check(live())
+  const always = await setup(t, 'antigravity', { loginDrops: 3 })
+  await assert.rejects(always.participant.check(live()), fails(/登录/))
+  assert.equal((await twice.calls()).length + (await always.calls()).length, 0)
+
+  const billing = async (kinds: string[]) => {
+    let asked = 0
+    const { participant } = await setup(t, 'codex', {}, {
+      billing: async client => {
+        const kind = kinds[asked++]
+        return (kind === 'no-extra-charges' ? { kind, version: client.version, checkedAt: '' } : { kind }) as BillingStatus
+      },
+    })
+    const passed = await participant.check(live()).then(() => true, () => false)
+    return [passed, asked]
+  }
+  assert.deepEqual(await billing(['unknown', 'no-extra-charges']), [true, 2])
+  assert.deepEqual(await billing(['unknown', 'unknown', 'unknown', 'no-extra-charges']), [false, 3])
+  assert.deepEqual(await billing(['may-charge', 'no-extra-charges']), [false, 1], 'a clear no is final')
+  assert.deepEqual(await billing(['exhausted', 'no-extra-charges']), [false, 1])
 })

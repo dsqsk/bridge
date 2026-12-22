@@ -119,6 +119,11 @@ const ANTIGRAVITY_SETTINGS = {
   },
 }
 
+const CHECK_ATTEMPTS = 3
+
+// The check could not get a clear answer, which may be a dropped connection.
+class Unconfirmed extends ParticipantError {}
+
 const REASONS = {
   client: '客户端不可用或版本无法识别',
   login: '客户端未用订阅账户登录',
@@ -158,6 +163,18 @@ export class NativeParticipant implements Participant {
     const found = this.#adapter.version.exec(version.stdout)?.[1]
     if (version.code !== 0 || !found) throw new ParticipantError(REASONS.client)
 
+    // Both checks go over the network but call no model, so a dropped connection is worth
+    // another try. Each try still needs a clear yes; a clear no on charges or quota is final.
+    for (let attempt = 1; ; attempt++) {
+      try {
+        return await this.#authorize(path, found, signal)
+      } catch (error) {
+        if (!(error instanceof Unconfirmed) || attempt === CHECK_ATTEMPTS) throw error
+      }
+    }
+  }
+
+  async #authorize(path: string, version: string, signal: AbortSignal): Promise<void> {
     const login = await this.#run(path, this.#adapter.loginArgs, '', tmpdir(), 30_000, signal)
     let loggedIn = false
     try {
@@ -165,16 +182,17 @@ export class NativeParticipant implements Participant {
     } catch {
       // Unreadable status counts as not logged in.
     }
-    if (!loggedIn) throw new ParticipantError(REASONS.login)
+    if (!loggedIn) throw new Unconfirmed(REASONS.login)
 
     let status: BillingStatus | undefined
     try {
-      status = await this.#options.billing(Object.freeze({ path, version: found, env: this.#env }), signal)
+      status = await this.#options.billing(Object.freeze({ path, version, env: this.#env }), signal)
     } catch {
       signal.throwIfAborted()
     }
     if (status?.kind === 'exhausted') throw new ParticipantError(REASONS.exhausted)
-    if (status?.kind !== 'no-extra-charges' || status.version !== found) throw new ParticipantError(REASONS.billing)
+    if (status === undefined || status.kind === 'unknown') throw new Unconfirmed(REASONS.billing)
+    if (status.kind !== 'no-extra-charges' || status.version !== version) throw new ParticipantError(REASONS.billing)
   }
 
   async ask(prompt: string, schema: object, signal: AbortSignal): Promise<unknown> {
