@@ -1,0 +1,53 @@
+# Bridge
+
+Bridge 协调同一项目中的多个 Agent。目标是让你只交代一次需求。程序能查清的事实先验证，需要你取舍或授权时才提问。你回答后，下一位执行者应能带着决定和证据继续工作。
+
+**当前处于开发阶段。** 2026-12-23 确定了[正式架构基线 v2.2](docs/architecture.md)。[四种协作模式](docs/collaboration.md)与[非线性探索](docs/architecture.md#非线性探索)已纳入设计，自动切换和分支探索尚未实现。首个产品里程碑是[一次跨客户端、可重启、无需人工转述的交接](docs/plan.md#产品验收)。目前还不能自动完成这条流程。
+
+| 现在能做什么 | 验证边界 |
+| --- | --- |
+| [派工](src/dispatch.ts)、[快照](src/artifacts.ts)、[SQLite](src/store.ts)与[交叉审阅](src/runtime.ts) | [B04 修复通过离线复验](docs/reviews/B04.md#修订快照与交接)。重启时原子处理未知派工和转人工，R01 独立验收待执行 |
+| [目标与问题规则](src/core/goal.ts) | [B10 离线复审通过](docs/reviews/B10.md#实现第四轮与交接)。可区分开工阻塞与交付缺口，按证据和版本使过期结论失效。尚未接入持久化或实际派工 |
+| [多方讨论](src/discuss.ts)、[盲评](src/experiment.ts)和[本机网页](src/ui.ts) | 2026-12-22 曾以三个真实客户端完成一次讨论。网页可保存选择、生成下一步，讨论文件与审阅任务仍分开存储 |
+| [只读审阅](src/reviewers.ts)与[作者设计](docs/claude-author.md) | B06 有联调记录和返工项。真实自动作者、目标级验收与人工答复恢复尚未跑通，不默认使用付费 API |
+
+**下一步**　对 B04 修订快照进行 R01 独立验收。路径选择 E01 与协作模式选择 C01 可基于 B10 的同一份样例并行开发。项目账本 B11 等 R01 通过后接入。详见[开发计划与交接](docs/plan.md)。
+
+## 先看一次交接
+
+使用 Node.js 22.17 或更高版本。演示和测试只用 Node 内置功能，不读取账户、不调用模型。Node 22 可能提示 TypeScript 和 SQLite 支持仍处于实验阶段。
+
+```sh
+npm run demo
+npm test
+```
+
+样例中，首版会员首页的按钮在窄屏上被截断。审阅者要求修改，作者提交第二版，复审后任务停在 `ready`，等待你验收。截图名称和判断都是测试数据。完整类型检查需先用 `npm ci --ignore-scripts` 安装开发依赖，再运行 `npm run check`。
+
+## 让几个 Agent 讨论一个问题
+
+`npm run demo` 的最后一段是模拟讨论。要用真实客户端，复制 [配置样例](examples/discuss.config.json) 到 `.bridge/discuss.json`，填入本机路径和费用确认，然后：
+
+```sh
+npm run discuss -- "要不要加缓存？"          # 只预检，不调用模型
+npm run discuss -- --live "要不要加缓存？"   # 真实调用，消耗订阅额度
+```
+
+记录和报告保存在 `.bridge/discussions/`。首次真实讨论已在 2026-12-22 完成。客户端原始输出另存于 `.bridge/raw/`，只用于本机排查，可能含账户信息。
+
+## 本机查看与审阅
+
+在当前工作区运行以下命令启动本机网页，终端会显示访问地址。查看已有结果不调用模型。真实讨论需要额外确认，会消耗订阅额度。
+
+```sh
+node --experimental-strip-types src/ui-cli.ts --no-open
+```
+
+| 要核对的内容 | 入口 |
+| --- | --- |
+| 现在按什么架构开发 | [正式基线](docs/architecture.md) · [现有执行协议](docs/execution.md) |
+| 为什么这样选 | [协作模式裁决](docs/decisions.md#协作模式裁决) · [早期决定](docs/decisions.md#基线裁决) · [非线性探索讨论](docs/reviews/nonlinear-exploration.md) · [Claude 与 Gemini 的审阅及定向问答](docs/reviews/architecture-v2-dialogue.md) |
+| 什么时候探索、共创、审阅或归纳 | [协作模式与切换规则](docs/collaboration.md) · [三方讨论与英文原文](docs/reviews/collaboration-modes.md) · 尚未实现自动切换 |
+| 哪些任务可以领 | [任务依赖与文件范围](docs/plan.md) · [协作规则](AGENTS.md) |
+| 怎样复核实现 | [运行时演示](examples/runtime.ts) · [运行时测试](test/runtime.test.ts) · [存储测试](test/store.test.ts) · [网页测试](test/ui.test.ts) |
+| 研究方向与历史背景 | [原始愿景](docs/vision.md) · [研究假设](docs/research.md) · [五项盲评](docs/experiment-baseline.md) · [原架构](docs/architecture-v0.1.md) |
