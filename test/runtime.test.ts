@@ -737,3 +737,64 @@ test('B04 rework 2: a stored manifest changed or removed during review stops the
     }
   }
 })
+
+test('R01-01: content that was already sent back cannot return in a later round', async t => {
+  const reason = (step: Awaited<ReturnType<Runtime['step']>> | undefined) => step?.status === 'escalated' ? step.reason : undefined
+
+  await t.test('after an intermediate version', async t => {
+    const where = dirs(t)
+    const reviewer = mock('reviewer', [verdict('revise'), verdict('revise')])
+    const runtime = await start(t, where, [mock('author', ['A', 'B', 'A'].map(body => write(where.workspace, body))), reviewer])
+    await runtime.submit(task())
+    const steps = await runtime.drain()
+    assert.equal(reason(steps.at(-1)), 'submitted content repeats t/1')
+    assert.equal(runtime.read('t')?.ticket.state, 'needs_human')
+    assert.equal(reviewer.works.length, 2, 'the repeated content is not reviewed again')
+  })
+  await t.test('when the intermediate version had an extra file', async t => {
+    const where = dirs(t)
+    const extra = join(where.workspace, 'src', 'extra.ts')
+    const author = mock('author', [
+      write(where.workspace, 'A'),
+      () => { writeFileSync(extra, 'x'); return write(where.workspace, 'B')() },
+      () => { rmSync(extra); return write(where.workspace, 'A')() },
+    ])
+    const runtime = await start(t, where, [author, mock('reviewer', [verdict('revise'), verdict('revise')])])
+    await runtime.submit(task())
+    assert.equal(reason((await runtime.drain()).at(-1)), 'submitted content repeats t/1')
+  })
+  await t.test('after a restart', async t => {
+    const where = dirs(t)
+    const first = await start(t, where, [
+      mock('author', [write(where.workspace, 'A'), write(where.workspace, 'B')]),
+      mock('reviewer', [verdict('revise'), verdict('revise')]),
+    ])
+    await first.submit(task())
+    for (let i = 0; i < 4; i++) await first.step()
+    await first.close()
+    const next = await start(t, where, [mock('author', [write(where.workspace, 'A')]), mock('reviewer', [])])
+    assert.equal(reason((await next.drain()).at(-1)), 'submitted content repeats t/1')
+  })
+  await t.test('an earlier manifest that cannot be read stops the ticket without leaking its path', async t => {
+    const where = dirs(t)
+    const reviewer = mock('reviewer', [verdict('revise'), verdict('revise')])
+    const runtime = await start(t, where, [mock('author', ['A', 'B', 'C'].map(body => write(where.workspace, body))), reviewer])
+    await runtime.submit(task())
+    const submitted = await runtime.step()
+    assert.ok(submitted.status === 'accepted' && submitted.ticket.state === 'reviewing')
+    for (let i = 0; i < 3; i++) await runtime.step()
+    rmSync(runtime.manifestPath(submitted.ticket.artifact.snapshot))
+    assert.equal(reason(await runtime.step()), 'earlier manifest unavailable: t/1')
+    assert.equal(reviewer.works.length, 2)
+  })
+  await t.test('new content in every round still reaches ready', async t => {
+    const where = dirs(t)
+    const runtime = await start(t, where, [
+      mock('author', ['A', 'B', 'C'].map(body => write(where.workspace, body))),
+      mock('reviewer', [verdict('revise'), verdict('revise'), verdict('pass')]),
+    ])
+    await runtime.submit(task())
+    await runtime.drain()
+    assert.equal(runtime.read('t')?.ticket.state, 'ready')
+  })
+})
