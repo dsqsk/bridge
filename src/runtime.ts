@@ -81,8 +81,9 @@ export class Runtime {
   }
 
   // The only way to obtain a runtime. Takes the engine lock, opens the store and runs
-  // store.recover() exactly once, before any claim. Tickets whose run was in flight when
-  // the previous engine stopped go to needs_human instead of being run again.
+  // store.recoverAndEscalate() exactly once, before any claim. Tickets whose run was in
+  // flight when an earlier engine stopped go to needs_human instead of being run again,
+  // even if a previous start-up stopped between recovery and escalation.
   static async start(options: RuntimeOptions): Promise<Runtime> {
     const state = absolute(options.stateDir, 'State directory')
     const workspace = absolute(options.workspace, 'Workspace')
@@ -107,10 +108,7 @@ export class Runtime {
     let store: Store | undefined
     try {
       store = new Store(join(state, 'bridge.db'))
-      const recovered = store.recover()
-      for (const assignment of recovered) {
-        escalateIfCurrent(store, assignment.taskId, assignment.id, 'outcome unknown after restart')
-      }
+      const recovered = store.recoverAndEscalate()
       return new Runtime({
         store, state, workspace, allow: Object.freeze([...options.allow]), executors,
         owner: options.owner ?? 'engine-' + process.pid, lock, recovered,
@@ -289,7 +287,7 @@ export class Runtime {
   // Ends a run without an accepted report: one transaction revokes the assignment and
   // moves the ticket to needs_human. A run revoked by the user stays cancelled.
   #stop(assignment: Assignment, reason: string): Step {
-    // An engine stopped mid-run leaves the claim for recover() on the next start.
+    // An engine stopped mid-run leaves the claim for recovery on the next start.
     this.#open()
     if (this.#store.assignment(assignment.id)?.status === 'void') {
       return { status: 'revoked', assignmentId: assignment.id }
