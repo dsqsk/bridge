@@ -1,5 +1,5 @@
 import { DatabaseSync, type SQLOutputValue } from 'node:sqlite'
-import { accept, pending, type Report, type Ticket } from './core/review.ts'
+import { accept, escalate, pending, type Report, type Ticket } from './core/review.ts'
 
 // Durable tickets and assignments on one SQLite file. Every write runs in a single
 // IMMEDIATE transaction and compares the expected ticket version, so a stale writer,
@@ -224,10 +224,37 @@ export class Store {
   // when the previous process stopped have an unknown outcome: mark them for human
   // review instead of running them again.
   recover(): Assignment[] {
-    return this.#tx(() => this.#db.prepare(`
+    return this.#tx(() => this.#markUnknown())
+  }
+
+  // Engine start-up: recover() and escalation in one transaction, safe to repeat.
+  // Claimed assignments are marked unknown as in recover(); then every unknown
+  // assignment that is still its ticket's pending run, including one stranded by an
+  // earlier start-up that stopped before escalating, moves the ticket to needs_human.
+  // Unknown rows keep their status and reason. Returns only the newly marked ones.
+  recoverAndEscalate(): Assignment[] {
+    return this.#tx(() => {
+      const recovered = this.#markUnknown()
+      // Only unknown runs of active tickets can still be pending; the check below decides.
+      const unknown = this.#db.prepare(`
+        SELECT a.* FROM assignments a JOIN tickets t ON t.id = a.task_id
+        WHERE a.status = 'unknown' AND t.state IN ('authoring', 'reviewing') ORDER BY a.seq`)
+        .all().map(toAssignment)
+      for (const assignment of unknown) {
+        const stored = this.#read(assignment.taskId)
+        if (!stored || pending(stored.ticket)?.assignmentId !== assignment.id) continue
+        this.#write(assignment.taskId, stored.version, escalate(stored.ticket, 'outcome unknown after restart'))
+      }
+      return recovered
+    })
+  }
+
+  // Marks every claimed assignment unknown. Opens no transaction: callers run it inside #tx.
+  #markUnknown(): Assignment[] {
+    return this.#db.prepare(`
       UPDATE assignments SET status = 'unknown', reason = 'outcome unknown after restart'
       WHERE status = 'claimed' RETURNING *`).all().map(toAssignment)
-      .sort((a, b) => a.id.localeCompare(b.id)))
+      .sort((a, b) => a.id.localeCompare(b.id))
   }
 
   #read(taskId: string): Stored | undefined {

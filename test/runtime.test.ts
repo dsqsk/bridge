@@ -4,9 +4,10 @@ import { spawnSync } from 'node:child_process'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import type { Executor, Work } from '../src/core/executor.ts'
 import { createManifest } from '../src/artifacts.ts'
-import { escalate, open, type Report, type Result, type Task } from '../src/core/review.ts'
+import { cancel, escalate, open, type Report, type Result, type Task } from '../src/core/review.ts'
 import { Runtime } from '../src/runtime.ts'
 import { ReportConflict, Store } from '../src/store.ts'
 
@@ -298,6 +299,172 @@ test('a user cancel during a run drops the result and queues nothing', async t =
   assert.equal(stored.ticket.history.length, 0)
   assert.deepEqual(runtime.assignments('t').map(a => [a.id, a.status]), [['t/1', 'void']])
   assert.equal((await runtime.step()).status, 'idle')
+})
+
+test('a review stranded by a crash during recovery goes to a human once and refuses late reports', async t => {
+  const where = dirs(t)
+  const first = await start(t, where, [mock('author', [write(where.workspace, 'v1')]), mock('reviewer', [])])
+  await first.submit(task())
+  await first.step()
+  const before = first.read('t')!.ticket
+  assert.equal(before.state, 'reviewing')
+  const snapshot = before.state === 'reviewing' ? before.artifact.snapshot : ''
+  await first.close()
+  // A previous start-up committed recover() and stopped before escalating.
+  const side = new Store(join(where.stateDir, 'bridge.db'))
+  t.after(() => side.close())
+  assert.equal(side.claim('old')?.id, 't/2')
+  assert.equal(side.recover()[0]?.id, 't/2')
+
+  const reviewer = mock('reviewer', [])
+  const next = await start(t, where, [mock('author', []), reviewer])
+  assert.deepEqual(next.recovered, [], 'nothing was newly claimed')
+  const stored = next.read('t')!
+  assert.equal(stored.ticket.state, 'needs_human')
+  assert.equal(stored.ticket.state === 'needs_human' && stored.ticket.reason, 'outcome unknown after restart')
+  assert.equal(stored.version, 3)
+  assert.deepEqual(side.assignments('t').map(a => [a.id, a.status, a.reason]),
+    [['t/1', 'reported', null], ['t/2', 'unknown', 'outcome unknown after restart']])
+  assert.equal((await next.step()).status, 'idle')
+
+  // A late pass for the old review, delivered through a second connection.
+  assert.throws(() => side.report({
+    assignmentId: 't/2', executor: 'reviewer',
+    result: { kind: 'reviewed', snapshot, verdict: 'pass', evidence: ['src/export.ts#L1'] },
+  }), /Unexpected assignment/)
+  assert.equal(next.read('t')!.ticket.state, 'needs_human')
+  assert.equal(next.read('t')!.version, 3)
+  await next.close()
+
+  const again = await start(t, where, [mock('author', []), reviewer])
+  assert.deepEqual(again.recovered, [])
+  assert.equal(again.read('t')!.version, 3, 'repeated start-up writes nothing')
+  assert.equal(reviewer.works.length, 0, 'the review is never re-dispatched')
+})
+
+function sqlite(path: string, sql: string) {
+  const db = new DatabaseSync(path)
+  try { db.exec(sql) } finally { db.close() }
+}
+
+function ticketRow(path: string, id: string) {
+  const db = new DatabaseSync(path)
+  try {
+    const row = db.prepare('SELECT version, body FROM tickets WHERE id = ?').get(id)
+    assert.ok(row, 'ticket row missing')
+    return { version: Number(row['version']), ticket: JSON.parse(String(row['body'])) as unknown }
+  } finally { db.close() }
+}
+
+test('a failed escalation rolls back recovery and a later start-up escalates once', async t => {
+  const where = dirs(t)
+  const dbPath = join(where.stateDir, 'bridge.db')
+  const first = await start(t, where, [mock('author', [write(where.workspace, 'v1')]), mock('reviewer', [])])
+  await first.submit(task())
+  await first.step()
+  const before = first.read('t')!
+  assert.equal(before.ticket.state, 'reviewing')
+  await first.close()
+  const side = new Store(dbPath)
+  t.after(() => side.close())
+  assert.equal(side.claim('old')?.id, 't/2')
+
+  // Abort the escalation write so the start-up transaction must roll back as a whole.
+  sqlite(dbPath, `CREATE TRIGGER fail_escalation BEFORE UPDATE ON tickets
+    BEGIN SELECT RAISE(ABORT, 'injected escalation failure'); END`)
+  const reviewer = mock('reviewer', [])
+  await assert.rejects(
+    Runtime.start({ ...where, allow: ['.'], executors: [mock('author', []), reviewer] }),
+    /injected escalation failure/)
+  assert.deepEqual(side.assignments('t').map(a => [a.id, a.status, a.reason]),
+    [['t/1', 'reported', null], ['t/2', 'claimed', null]], 'the claim was not marked unknown')
+  const unchanged = ticketRow(dbPath, 't')
+  assert.equal(unchanged.version, before.version)
+  assert.deepEqual(unchanged.ticket, before.ticket)
+
+  sqlite(dbPath, 'DROP TRIGGER fail_escalation')
+  const next = await start(t, where, [mock('author', []), reviewer])
+  assert.deepEqual(next.recovered.map(a => a.id), ['t/2'])
+  const stored = next.read('t')!
+  assert.equal(stored.ticket.state, 'needs_human')
+  assert.equal(stored.ticket.state === 'needs_human' && stored.ticket.reason, 'outcome unknown after restart')
+  assert.equal(stored.version, before.version + 1)
+  assert.deepEqual(side.assignments('t').map(a => [a.id, a.status, a.reason]),
+    [['t/1', 'reported', null], ['t/2', 'unknown', 'outcome unknown after restart']])
+  await next.close()
+
+  const again = await start(t, where, [mock('author', []), reviewer])
+  assert.deepEqual(again.recovered, [])
+  assert.equal(again.read('t')!.version, before.version + 1, 'escalated exactly once')
+  assert.equal(reviewer.works.length, 0, 'the review is never re-dispatched')
+})
+
+test('an authoring run stranded by a crash during recovery goes to a human while other work runs', async t => {
+  const where = dirs(t)
+  const previous = await start(t, where, [mock('author', []), mock('reviewer', [])])
+  await previous.submit(task('t'))
+  await previous.submit(task('u'))
+  await previous.submit(task('v'))
+  const side = new Store(join(where.stateDir, 'bridge.db'))
+  t.after(() => side.close())
+  assert.equal(side.claim('old', 'author')?.id, 't/1')
+  assert.equal(side.recover()[0]?.id, 't/1')
+  // The engine started after that recovery claimed u/1 and died mid-run too.
+  assert.equal(side.claim('old-2', 'author')?.id, 'u/1')
+  await previous.close()
+
+  const author = mock('author', [write(where.workspace, 'v1\n')])
+  const runtime = await start(t, where, [author, mock('reviewer', [])])
+  assert.deepEqual(runtime.recovered.map(a => [a.id, a.status]), [['u/1', 'unknown']])
+  for (const id of ['t', 'u']) {
+    const stored = runtime.read(id)!
+    assert.equal(stored.ticket.state, 'needs_human')
+    assert.equal(stored.version, 2)
+  }
+  assert.throws(() => side.report({
+    assignmentId: 't/1', executor: 'author',
+    result: { kind: 'submitted', artifact: { kind: 'code', snapshot: 'late', evidence: ['src/export.ts'] } },
+  }), /Unexpected assignment/)
+  assert.equal(runtime.read('t')!.ticket.state, 'needs_human')
+
+  const step = await runtime.step()
+  assert.equal(step.status === 'accepted' && step.assignmentId, 'v/1', 'other queued work runs')
+  assert.equal(author.works.length, 1, 't/1 and u/1 never run again')
+  await runtime.close()
+
+  const again = await start(t, where, [author, mock('reviewer', [])])
+  assert.deepEqual(again.recovered, [])
+  assert.equal(again.read('t')!.version, 2)
+  assert.equal(again.read('u')!.version, 2)
+  assert.equal(again.read('v')!.ticket.state, 'reviewing')
+})
+
+test('recovery leaves a cancelled ticket with a stranded unknown assignment alone', async t => {
+  const where = dirs(t)
+  const previous = await start(t, where, [mock('author', []), mock('reviewer', [])])
+  await previous.submit(task('t'))
+  await previous.submit(task('u'))
+  const side = new Store(join(where.stateDir, 'bridge.db'))
+  t.after(() => side.close())
+  assert.equal(side.claim('old', 'author')?.id, 't/1')
+  assert.equal(side.recover()[0]?.id, 't/1')
+  const stored = side.read('t')!
+  side.update('t', stored.version, cancel(stored.ticket, 'user cancelled'))
+  await previous.close()
+
+  const author = mock('author', [write(where.workspace, 'u1\n')])
+  const runtime = await start(t, where, [author, mock('reviewer', [])])
+  assert.deepEqual(runtime.recovered, [])
+  assert.equal(runtime.read('t')!.ticket.state, 'cancelled')
+  assert.equal(runtime.read('t')!.version, 2)
+  assert.deepEqual(side.assignments('t').map(a => a.status), ['unknown'])
+  const step = await runtime.step()
+  assert.equal(step.status === 'accepted' && step.assignmentId, 'u/1', 'other queued work runs')
+  await runtime.close()
+
+  const again = await start(t, where, [author, mock('reviewer', [])])
+  assert.equal(again.read('t')!.ticket.state, 'cancelled')
+  assert.equal(again.read('t')!.version, 2)
 })
 
 test('a run in flight when the engine died is marked unknown and handed to a human once', async t => {
