@@ -6,12 +6,12 @@ Bridge 协调同一项目中的多个 Agent。目标是让你只交代一次需�
 
 | 现在能做什么 | 验证边界 |
 | --- | --- |
-| [派工](src/dispatch.ts)、[快照](src/artifacts.ts)、[SQLite](src/store.ts)与[交叉审阅](src/runtime.ts) | [B04 修复通过离线复验](docs/reviews/B04.md#修订快照与交接)。重启时原子处理未知派工和转人工，R01 独立验收待执行 |
+| [派工](src/dispatch.ts)、[快照](src/artifacts.ts)、[SQLite](src/store.ts)与[交叉审阅](src/runtime.ts) | [B04 修复通过离线复验](docs/reviews/B04.md#修订快照与交接)。重启时原子处理未知派工和转人工。[R01 首轮验收](docs/reviews/R01.md)四项中三项通过，R01-01 已修复待独立复验 |
 | [目标与问题规则](src/core/goal.ts) | [B10 离线复审通过](docs/reviews/B10.md#实现第四轮与交接)。可区分开工阻塞与交付缺口，按证据和版本使过期结论失效。尚未接入持久化或实际派工 |
 | [多方讨论](src/discuss.ts)、[盲评](src/experiment.ts)和[本机网页](src/ui.ts) | 2026-12-22 曾以三个真实客户端完成一次讨论。网页可保存选择、生成下一步，讨论文件与审阅任务仍分开存储 |
 | [只读审阅](src/reviewers.ts)与[作者设计](docs/claude-author.md) | B06 有联调记录和返工项。真实自动作者、目标级验收与人工答复恢复尚未跑通，不默认使用付费 API |
 
-**下一步**　对 B04 修订快照进行 R01 独立验收。路径选择 E01 与协作模式选择 C01 可基于 B10 的同一份样例并行开发。项目账本 B11 等 R01 通过后接入。详见[开发计划与交接](docs/plan.md)。
+**下一步**　独立复验 [R01-01 修复](docs/reviews/R01.md#第一轮返工--作者回报)，通过后关闭 R01。路径选择 E01 与协作模式选择 C01 可基于 B10 的同一份样例并行开发。项目账本 B11 等 R01 通过后接入。详见[开发计划与交接](docs/plan.md)。
 
 ## 先看一次交接
 
