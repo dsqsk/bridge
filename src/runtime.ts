@@ -271,6 +271,7 @@ export class Runtime {
     if (result.kind !== 'submitted' || ticket.state !== 'authoring') return report
     const { manifest } = await createManifest({ root: this.#workspace, allow: this.#allow, baseline })
     if (unchanged(baseline, manifest)) throw new Error('submitted without changes')
+    await this.#refuseRepeat(ticket, manifest)
     const missing = unreferenced(result.artifact.evidence, manifest)
     if (missing) throw new Error('evidence not in snapshot: ' + missing)
     await this.#save(manifest)
@@ -282,6 +283,22 @@ export class Runtime {
         artifact: Object.freeze({ kind: result.artifact.kind, snapshot: manifest.id, evidence: result.artifact.evidence }),
       }),
     })
+  }
+
+  // Content that was submitted before cannot come back in a later round. A manifest ID
+  // also covers its baseline, so equal files get a new ID and must be compared directly.
+  async #refuseRepeat(ticket: Ticket, manifest: Manifest) {
+    const files = JSON.stringify(manifest.files)
+    for (const { assignmentId, result } of ticket.history) {
+      if (result.kind !== 'submitted') continue
+      let earlier: Manifest
+      try {
+        earlier = await this.#load(result.artifact.snapshot)
+      } catch {
+        throw new Error('earlier manifest unavailable: ' + assignmentId)
+      }
+      if (JSON.stringify(earlier.files) === files) throw new Error('submitted content repeats ' + assignmentId)
+    }
   }
 
   // Ends a run without an accepted report: one transaction revokes the assignment and
