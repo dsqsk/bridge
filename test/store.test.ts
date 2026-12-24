@@ -1,11 +1,14 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { copyFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
+import { pathToFileURL } from 'node:url'
 import { Worker } from 'node:worker_threads'
 import { cancel, open, pending, type Report, type Result, type Ticket } from '../src/core/review.ts'
-import { ReportConflict, Store, VersionConflict } from '../src/store.ts'
+import { openDatabase, ReportConflict, Store, VersionConflict, type Database } from '../src/store.ts'
 
 const task = (id = 't') => ({
   id, goal: '修复导出', criteria: ['空表导出含表头'], author: 'author', reviewer: 'reviewer', maxRevisions: 2,
@@ -279,4 +282,260 @@ test('parallel workers racing on one file never double-claim', async t => {
 
   const check = openStore(t, path)
   for (const id of ['a', 'b', 'c']) assert.equal(check.assignment(id + '/1')?.status, 'claimed')
+})
+
+// ---------- B11: shared database, migration, backup and way back ----------
+
+// src/store.ts of commit b7c3cf1, the last one before the ledger, kept byte for byte, so "an old
+// program" is the real one without needing the Git history. It is .txt to stay out of the type
+// check, where its import of ./core/review.ts would not resolve. Never edit it.
+const OLD_STORE = new URL('./fixtures/store-b7c3cf1.ts.txt', import.meta.url)
+const OLD_STORE_SHA256 = 'c00668f1a5c6113e05b5b11085f0a606aaf55d257768e6bc3272901c08f5693b'
+
+async function oldProgram(t: test.TestContext): Promise<typeof Store> {
+  const dir = mkdtempSync(join(tmpdir(), 'bridge-b11-old-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  mkdirSync(join(dir, 'core'))
+  const source = readFileSync(OLD_STORE)
+  assert.equal(createHash('sha256').update(source).digest('hex'), OLD_STORE_SHA256, 'the old program was changed')
+  writeFileSync(join(dir, 'store.ts'), source)
+  copyFileSync(new URL('../src/core/review.ts', import.meta.url), join(dir, 'core/review.ts'))
+  return (await import(pathToFileURL(join(dir, 'store.ts')).href) as { Store: typeof Store }).Store
+}
+
+// An old database with one reported, one queued and one failed assignment.
+async function oldDatabase(t: test.TestContext) {
+  const Old = await oldProgram(t)
+  const path = tempDb(t)
+  const store = new Old(path)
+  const { ticket } = store.create(open(task()))
+  store.claim('engine')
+  store.report(reportFor(ticket, submit('s1')))
+  store.create(open(task('u')))
+  store.claim('engine', 'author')
+  store.fail('u/1', 'quota exceeded')
+  store.close()
+  return { path, Old }
+}
+
+const LEGACY_TABLES = ['tickets', 'assignments', 'conflicts']
+const dump = (path: string, tables = LEGACY_TABLES) => {
+  const db = new DatabaseSync(path, { readOnly: true })
+  try {
+    return JSON.stringify(tables.map(name => db.prepare(`SELECT * FROM ${name} ORDER BY 1`).all()))
+  } finally {
+    db.close()
+  }
+}
+const pragma = (path: string, name: string) => {
+  const db = new DatabaseSync(path, { readOnly: true })
+  try {
+    return Object.values(db.prepare('PRAGMA ' + name).get()!)[0]
+  } finally {
+    db.close()
+  }
+}
+const backups = (path: string) => readdirSync(dirname(path)).filter(name => name.endsWith('.bak')).sort()
+
+function opened(t: test.TestContext, path: string): Database {
+  const db = openDatabase(path)
+  t.after(() => { if (db.sql.isOpen) db.close() })
+  return db
+}
+
+// Runs `act` around one SQL statement of the migration, in place of a crash or another process.
+function intercept(t: test.TestContext, match: RegExp, act: (original: () => void) => void) {
+  const original = DatabaseSync.prototype.exec
+  DatabaseSync.prototype.exec = function (this: DatabaseSync, sql: string) {
+    if (match.test(sql)) act(() => original.call(this, sql))
+    else original.call(this, sql)
+  }
+  const restore = () => { DatabaseSync.prototype.exec = original }
+  t.after(restore)
+  return restore
+}
+
+test('one database serves both a store and other callers, and the owner closes it', t => {
+  const db = opened(t, tempDb(t))
+  const store = new Store(db)
+  store.create(open(task()))
+  assert.equal(db.sql.prepare('SELECT count(*) AS n FROM tickets').get()!['n'], 1)
+  store.close()
+  assert.equal(store.read('t')?.version, 1, 'closing a store that borrowed the database leaves it open')
+
+  assert.throws(() => db.tx(() => { store.create(open(task('u'))) }), /Nested transaction/)
+  assert.equal(store.read('u'), undefined)
+  assert.throws(() => db.tx(() => {
+    db.sql.exec(`UPDATE tickets SET version = 9`)
+    throw new Error('stop')
+  }), /stop/)
+  assert.equal(store.read('t')?.version, 1)
+})
+
+test('M1 an old database keeps every row, gains empty ledger tables and leaves a usable backup', async t => {
+  const { path, Old } = await oldDatabase(t)
+  const before = dump(path)
+  assert.equal(pragma(path, 'user_version'), 0)
+
+  const db = opened(t, path)
+  assert.equal(dump(path), before)
+  assert.equal(pragma(path, 'user_version'), 1)
+  assert.equal(db.sql.prepare('SELECT mode FROM dispatch').get()!['mode'], 'legacy')
+  const tables = db.sql.prepare(`SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%'`)
+    .all().map(row => String(row['name'])).filter(name => !LEGACY_TABLES.includes(name))
+  assert.equal(tables.length, 16)
+  for (const name of tables) assert.equal(db.sql.prepare(`SELECT count(*) AS n FROM ${name}`).get()!['n'], 0, name)
+  db.close()
+
+  const [backup, ...rest] = backups(path)
+  assert.deepEqual(rest, [])
+  const copy = join(dirname(path), backup!)
+  assert.equal(pragma(copy, 'user_version'), 0)
+  assert.equal(dump(copy), before)
+  const restored = new Old(copy)
+  assert.equal(restored.claim('engine')?.id, 't/2')
+  restored.close()
+
+  opened(t, path).close()
+  assert.equal(backups(path).length, 1, 'opening a migrated database does nothing more')
+})
+
+test('M1 a new database is created in the new format without a backup', t => {
+  const path = tempDb(t)
+  opened(t, path).close()
+  assert.equal(pragma(path, 'user_version'), 1)
+  assert.deepEqual(backups(path), [])
+})
+
+test('M2 a write between backup and lock is included by backing up again', async t => {
+  const { path, Old } = await oldDatabase(t)
+  let writes = 0
+  intercept(t, /^VACUUM INTO/, original => {
+    original()
+    if (writes++ > 0) return
+    const other = new Old(path)
+    other.create(open(task('late')))
+    other.close()
+  })
+  const db = opened(t, path)
+  assert.equal(writes, 2)
+  assert.equal(new Store(db).read('late')?.version, 1)
+  const [backup, ...rest] = backups(path)
+  assert.deepEqual(rest, [], 'the outdated backup is removed')
+  assert.equal(dump(join(dirname(path), backup!)), dump(path))
+})
+
+test('M2 constant writes stop the migration after three attempts and keep the old format', async t => {
+  const { path, Old } = await oldDatabase(t)
+  let writes = 0
+  const restore = intercept(t, /^VACUUM INTO/, original => {
+    original()
+    const other = new Old(path)
+    other.create(open(task('late-' + writes++)))
+    other.close()
+  })
+  assert.throws(() => openDatabase(path), /kept changing/)
+  assert.equal(writes, 3)
+  assert.equal(pragma(path, 'user_version'), 0)
+  assert.deepEqual(backups(path), [])
+  restore()
+  opened(t, path)
+  assert.equal(pragma(path, 'user_version'), 1)
+})
+
+for (const [name, match, message] of [
+  ['the backup fails', /^VACUUM INTO/, /disk full/],
+  ['the process stops before the new format is committed', /^PRAGMA user_version = /, /disk full/],
+] as const) {
+  test(`M2 when ${name}, the old format and data stay and the migration can be repeated`, async t => {
+    const { path } = await oldDatabase(t)
+    const before = dump(path)
+    const restore = intercept(t, match, () => { throw new Error('disk full') })
+    assert.throws(() => openDatabase(path), message)
+    restore()
+    assert.equal(pragma(path, 'user_version'), 0)
+    assert.equal(dump(path), before)
+    const db = new DatabaseSync(path, { readOnly: true })
+    assert.equal(db.prepare(`SELECT count(*) AS n FROM sqlite_schema WHERE name = 'goals'`).get()!['n'], 0)
+    db.close()
+    assert.deepEqual(backups(path), [])
+
+    opened(t, path)
+    assert.equal(pragma(path, 'user_version'), 1)
+    assert.equal(dump(path), before)
+  })
+}
+
+test('M2 a backup that does not match the database stops the migration', async t => {
+  const { path } = await oldDatabase(t)
+  intercept(t, /^VACUUM INTO/, original => {
+    original()
+    const copy = new DatabaseSync(join(dirname(path), backups(path)[0]!))
+    copy.prepare('DELETE FROM assignments WHERE id = ?').run('u/1')
+    copy.close()
+  })
+  assert.throws(() => openDatabase(path), /Backup does not match/)
+  assert.equal(pragma(path, 'user_version'), 0)
+})
+
+test('M3 an old program keeps working in legacy mode and finds nothing to claim in ledger mode', async t => {
+  const { path, Old } = await oldDatabase(t)
+  const db = opened(t, path)
+  let old = new Old(path)
+  assert.equal(old.claim('engine')?.id, 't/2')
+  const ticket = old.read('t')!.ticket
+  assert.equal(old.report(reportFor(ticket, review('s1', 'revise'))).ticket.state, 'authoring')
+  old.claim('engine')
+  old.fail('t/3', 'stopped')
+  old.close()
+
+  db.sql.prepare(`INSERT INTO dispatch_log (command_id, digest, mode, principal, body, at)
+    VALUES ('c1', 'd', 'ledger', 'user:kun', '{}', 1)`).run()
+  old = new Old(path)
+  old.create(open(task('v')))
+  assert.equal(old.claim('engine'), undefined)
+  assert.equal(old.assignment('v/1')?.status, 'queued', 'the task waits in the queue')
+  old.close()
+})
+
+test('M4 a newer format is refused and the file is not touched', t => {
+  const path = tempDb(t)
+  const db = new DatabaseSync(path)
+  db.exec('CREATE TABLE future (x) ; PRAGMA user_version = 2')
+  db.close()
+  assert.throws(() => openDatabase(path), /newer than this program/)
+  assert.throws(() => new Store(path), /newer than this program/)
+  assert.equal(pragma(path, 'user_version'), 2)
+  assert.equal(pragma(path, 'journal_mode'), 'delete', 'not even the journal mode changed')
+  assert.deepEqual(readdirSync(dirname(path)), [basename(path)])
+})
+
+test('M5 restoring the backup loses later writes, passes the checks and lets the old program continue', async t => {
+  const { path, Old } = await oldDatabase(t)
+  const before = dump(path)
+  const db = opened(t, path)
+  const store = new Store(db)
+  store.create(open(task('later')))
+  store.claim('engine', 'reviewer')
+  assert.notEqual(dump(path), before)
+
+  // Section 7: move the three files aside while -wal still exists, then copy the backup.
+  const aside = join(dirname(path), 'aside')
+  mkdirSync(aside)
+  assert.ok(readdirSync(dirname(path)).includes(basename(path) + '-wal'))
+  for (const suffix of ['', '-wal', '-shm']) renameSync(path + suffix, join(aside, basename(path) + suffix))
+  db.close()
+  const [backup] = backups(path)
+  copyFileSync(join(dirname(path), backup!), path)
+
+  assert.equal(pragma(path, 'integrity_check'), 'ok')
+  const check = new DatabaseSync(path, { readOnly: true })
+  assert.deepEqual(check.prepare('PRAGMA foreign_key_check').all(), [])
+  check.close()
+  assert.equal(pragma(path, 'user_version'), 0)
+  assert.equal(dump(path), before)
+  const old = new Old(path)
+  assert.equal(old.read('later'), undefined, 'writes after the backup are gone')
+  assert.equal(old.claim('engine')?.id, 't/2')
+  old.close()
 })
