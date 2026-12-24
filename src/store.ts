@@ -1,3 +1,6 @@
+import { randomBytes } from 'node:crypto'
+import { closeSync, fsyncSync, openSync, rmSync } from 'node:fs'
+import { dirname } from 'node:path'
 import { DatabaseSync, type SQLOutputValue } from 'node:sqlite'
 import { accept, escalate, pending, type Report, type Ticket } from './core/review.ts'
 
@@ -87,24 +90,415 @@ CREATE TABLE IF NOT EXISTS conflicts (
 ) STRICT;
 `
 
+// Tables of the project ledger, written only by ledger.ts. They live in the same file so one
+// transaction sees both the old tickets and the goals. Format 1 is created as a whole:
+// it is migrated once, so parts that later work uses are already here.
+const LEDGER_SCHEMA = `
+CREATE TABLE project (
+  one INTEGER PRIMARY KEY CHECK (one = 1),
+  id TEXT NOT NULL, workspace TEXT NOT NULL, created_at INTEGER NOT NULL
+) STRICT;
+CREATE TABLE dispatch_log (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  command_id TEXT NOT NULL UNIQUE,
+  digest TEXT NOT NULL,
+  mode TEXT NOT NULL CHECK (mode IN ('legacy','ledger')),
+  principal TEXT NOT NULL,
+  body TEXT NOT NULL,
+  at INTEGER NOT NULL
+) STRICT;
+CREATE VIEW dispatch AS
+  SELECT COALESCE((SELECT mode FROM dispatch_log ORDER BY seq DESC LIMIT 1), 'legacy') AS mode;
+CREATE TABLE goals (
+  id TEXT PRIMARY KEY,
+  version INTEGER NOT NULL CHECK (version > 0),
+  status TEXT NOT NULL CHECK (status IN ('active','cancelled')),
+  statement TEXT NOT NULL,
+  measurement TEXT NOT NULL,
+  limits TEXT NOT NULL,
+  policy_version TEXT NOT NULL,
+  body TEXT NOT NULL
+) STRICT;
+CREATE TABLE events (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  goal_id TEXT NOT NULL REFERENCES goals(id),
+  event_id TEXT NOT NULL,
+  digest TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  principal TEXT NOT NULL,
+  body TEXT NOT NULL,
+  outcome TEXT NOT NULL,
+  at INTEGER NOT NULL,
+  UNIQUE (goal_id, event_id)
+) STRICT;
+CREATE TABLE decisions (
+  id TEXT PRIMARY KEY,
+  goal_id TEXT NOT NULL REFERENCES goals(id),
+  event_seq INTEGER NOT NULL REFERENCES events(seq),
+  kind TEXT NOT NULL CHECK (kind IN ('create','answer','goal','authority','rules','question','measurement','limits',
+    'branch','bind','intent','wait','retry','reopen','review','reconcile','retract','discard','cancel')),
+  goal_revision INTEGER NOT NULL,
+  question_id TEXT, question_version INTEGER,
+  principal TEXT NOT NULL,
+  body TEXT NOT NULL,
+  supersedes TEXT REFERENCES decisions(id)
+) STRICT;
+CREATE INDEX decisions_count ON decisions(goal_id, kind, question_id);
+CREATE TABLE branches (
+  id TEXT PRIMARY KEY,
+  goal_id TEXT NOT NULL REFERENCES goals(id),
+  question_id TEXT NOT NULL,
+  parents TEXT NOT NULL,
+  decision_id TEXT NOT NULL REFERENCES decisions(id),
+  status TEXT NOT NULL CHECK (status IN ('open','closed'))
+) STRICT;
+CREATE TABLE branch_bindings (
+  branch_id TEXT NOT NULL REFERENCES branches(id),
+  goal_revision INTEGER NOT NULL,
+  question_version INTEGER NOT NULL,
+  source_snapshot TEXT NOT NULL,
+  decision_id TEXT NOT NULL REFERENCES decisions(id),
+  PRIMARY KEY (branch_id, goal_revision, question_version)
+) STRICT;
+CREATE TABLE intents (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  id TEXT NOT NULL UNIQUE,
+  goal_id TEXT NOT NULL REFERENCES goals(id),
+  branch_id TEXT NOT NULL REFERENCES branches(id),
+  decision_id TEXT NOT NULL REFERENCES decisions(id),
+  dedupe_key TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('open','claimed','done','stale','void')),
+  purpose TEXT NOT NULL CHECK (purpose IN ('work','check','review','acceptance')),
+  mode TEXT CHECK (mode IN ('exploration','co_design','adversarial_review','synthesis')),
+  executor TEXT NOT NULL,
+  access TEXT NOT NULL CHECK (access IN ('none','read','write')),
+  body TEXT NOT NULL,
+  definition TEXT NOT NULL,
+  context TEXT NOT NULL,
+  policy_version TEXT NOT NULL,
+  retry_of INTEGER REFERENCES runs(id),
+  ticket_id TEXT REFERENCES tickets(id),
+  reason TEXT,
+  CHECK (purpose <> 'review' OR mode IS 'adversarial_review'),
+  CHECK (access <> 'write' OR (purpose = 'work' AND mode IS NOT 'adversarial_review'))
+) STRICT;
+CREATE INDEX intents_open ON intents(status, seq);
+CREATE UNIQUE INDEX intents_once ON intents(goal_id, dedupe_key) WHERE status IN ('open','claimed','done');
+CREATE UNIQUE INDEX intents_one_retry ON intents(retry_of) WHERE status IN ('open','claimed','done');
+CREATE TABLE runs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  intent_id TEXT NOT NULL UNIQUE REFERENCES intents(id),
+  goal_id TEXT NOT NULL REFERENCES goals(id),
+  executor TEXT NOT NULL,
+  principal TEXT NOT NULL,
+  model TEXT,
+  access TEXT NOT NULL CHECK (access IN ('none','read','write')),
+  status TEXT NOT NULL CHECK (status IN ('claimed','reported','failed','unknown','void')),
+  applied TEXT CHECK (applied IN ('none','applied','pending','discarded','rejected')),
+  owner TEXT NOT NULL,
+  authority_version INTEGER NOT NULL,
+  input_snapshot TEXT,
+  claimed_at INTEGER NOT NULL,
+  lost_at INTEGER,
+  ended_at INTEGER,
+  report TEXT, usage TEXT, reason TEXT,
+  CHECK (CASE status WHEN 'claimed' THEN ended_at IS NULL AND lost_at IS NULL
+                     WHEN 'unknown' THEN ended_at IS NULL AND lost_at IS NOT NULL
+                     WHEN 'void' THEN 1 ELSE ended_at IS NOT NULL END),
+  CHECK ((status = 'reported') = (applied IS NOT NULL)),
+  CHECK (ended_at IS NOT NULL OR (report IS NULL AND usage IS NULL))
+) STRICT;
+CREATE UNIQUE INDEX runs_one_slot ON runs(executor) WHERE ended_at IS NULL AND lost_at IS NULL;
+CREATE INDEX runs_goal ON runs(goal_id, applied);
+CREATE TABLE snapshots (
+  goal_id TEXT NOT NULL REFERENCES goals(id),
+  id TEXT NOT NULL,
+  origin TEXT NOT NULL CHECK (origin IN ('baseline','run','external')),
+  lineage_complete INTEGER NOT NULL CHECK (lineage_complete IN (0,1)),
+  PRIMARY KEY (goal_id, id)
+) STRICT;
+CREATE TABLE snapshot_sources (
+  goal_id TEXT NOT NULL, snapshot_id TEXT NOT NULL, source_id TEXT NOT NULL,
+  run_id INTEGER NOT NULL REFERENCES runs(id),
+  PRIMARY KEY (goal_id, snapshot_id, source_id, run_id),
+  FOREIGN KEY (goal_id, snapshot_id) REFERENCES snapshots(goal_id, id),
+  FOREIGN KEY (goal_id, source_id) REFERENCES snapshots(goal_id, id)
+) STRICT;
+CREATE TABLE contributions (
+  goal_id TEXT NOT NULL, snapshot_id TEXT NOT NULL,
+  principal TEXT NOT NULL,
+  run_id INTEGER NOT NULL REFERENCES runs(id),
+  PRIMARY KEY (goal_id, snapshot_id, principal),
+  FOREIGN KEY (goal_id, snapshot_id) REFERENCES snapshots(goal_id, id)
+) STRICT;
+CREATE TABLE observations (
+  id TEXT PRIMARY KEY,
+  goal_id TEXT NOT NULL REFERENCES goals(id),
+  question_id TEXT NOT NULL, question_version INTEGER NOT NULL,
+  run_id INTEGER NOT NULL REFERENCES runs(id),
+  ordinal INTEGER NOT NULL CHECK (ordinal > 0),
+  check_name TEXT NOT NULL,
+  spec TEXT NOT NULL,
+  snapshot_id TEXT,
+  measurement TEXT NOT NULL, measurement_digest TEXT NOT NULL,
+  material TEXT NOT NULL, material_digest TEXT NOT NULL,
+  visibility TEXT NOT NULL,
+  retracted_seq INTEGER REFERENCES events(seq),
+  UNIQUE (run_id, ordinal),
+  UNIQUE (id, question_id)
+) STRICT;
+CREATE TABLE carried_versions (
+  goal_id TEXT NOT NULL REFERENCES goals(id),
+  question_id TEXT NOT NULL, version INTEGER NOT NULL,
+  event_seq INTEGER NOT NULL REFERENCES events(seq),
+  PRIMARY KEY (goal_id, question_id, version)
+) STRICT;
+CREATE TABLE citations (
+  ref TEXT PRIMARY KEY,
+  observation_id TEXT NOT NULL,
+  question_id TEXT NOT NULL, question_version INTEGER NOT NULL,
+  result TEXT NOT NULL CHECK (result IN ('pass','fail')),
+  adapter TEXT NOT NULL,
+  event_seq INTEGER NOT NULL REFERENCES events(seq),
+  UNIQUE (observation_id, question_version),
+  FOREIGN KEY (observation_id, question_id) REFERENCES observations(id, question_id)
+) STRICT;
+CREATE TABLE quarantine (
+  id INTEGER PRIMARY KEY,
+  goal_id TEXT NOT NULL, event_id TEXT NOT NULL,
+  digest TEXT NOT NULL, body TEXT NOT NULL, reason TEXT NOT NULL, at INTEGER NOT NULL,
+  UNIQUE (goal_id, event_id, digest)
+) STRICT;
+
+-- Append-only records.
+CREATE TRIGGER dispatch_log_no_update BEFORE UPDATE ON dispatch_log BEGIN SELECT RAISE(ABORT, 'append only'); END;
+CREATE TRIGGER dispatch_log_no_delete BEFORE DELETE ON dispatch_log BEGIN SELECT RAISE(ABORT, 'append only'); END;
+CREATE TRIGGER events_no_update BEFORE UPDATE ON events BEGIN SELECT RAISE(ABORT, 'append only'); END;
+CREATE TRIGGER events_no_delete BEFORE DELETE ON events BEGIN SELECT RAISE(ABORT, 'append only'); END;
+CREATE TRIGGER decisions_no_update BEFORE UPDATE ON decisions BEGIN SELECT RAISE(ABORT, 'append only'); END;
+CREATE TRIGGER decisions_no_delete BEFORE DELETE ON decisions BEGIN SELECT RAISE(ABORT, 'append only'); END;
+CREATE TRIGGER citations_no_update BEFORE UPDATE ON citations BEGIN SELECT RAISE(ABORT, 'append only'); END;
+CREATE TRIGGER citations_no_delete BEFORE DELETE ON citations BEGIN SELECT RAISE(ABORT, 'append only'); END;
+CREATE TRIGGER contributions_no_update BEFORE UPDATE ON contributions BEGIN SELECT RAISE(ABORT, 'append only'); END;
+CREATE TRIGGER contributions_no_delete BEFORE DELETE ON contributions BEGIN SELECT RAISE(ABORT, 'append only'); END;
+CREATE TRIGGER carried_versions_no_update BEFORE UPDATE ON carried_versions BEGIN SELECT RAISE(ABORT, 'append only'); END;
+CREATE TRIGGER carried_versions_no_delete BEFORE DELETE ON carried_versions BEGIN SELECT RAISE(ABORT, 'append only'); END;
+CREATE TRIGGER observations_no_delete BEFORE DELETE ON observations BEGIN SELECT RAISE(ABORT, 'append only'); END;
+-- An observation has one mutable column: the retraction mark, set at most once.
+CREATE TRIGGER observations_fixed BEFORE UPDATE ON observations
+WHEN OLD.retracted_seq IS NOT NULL OR NEW.retracted_seq IS NULL
+  OR (NEW.id, NEW.goal_id, NEW.question_id, NEW.question_version, NEW.run_id, NEW.ordinal, NEW.check_name, NEW.spec, NEW.snapshot_id,
+      NEW.measurement, NEW.measurement_digest, NEW.material, NEW.material_digest, NEW.visibility)
+  IS NOT (OLD.id, OLD.goal_id, OLD.question_id, OLD.question_version, OLD.run_id, OLD.ordinal, OLD.check_name, OLD.spec, OLD.snapshot_id,
+      OLD.measurement, OLD.measurement_digest, OLD.material, OLD.material_digest, OLD.visibility)
+BEGIN SELECT RAISE(ABORT, 'observation is immutable'); END;
+-- A citation needs an observation that is not retracted, a run that took effect, and a version
+-- chain that allows carrying from the observed version to the cited one.
+-- Whether the cited version is the current one is checked by the Ledger, not here.
+CREATE TRIGGER citations_allowed BEFORE INSERT ON citations BEGIN
+  SELECT RAISE(ABORT, 'observation retracted') FROM observations
+    WHERE id = NEW.observation_id AND retracted_seq IS NOT NULL;
+  SELECT RAISE(ABORT, 'run not applied') FROM observations o JOIN runs r ON r.id = o.run_id
+    WHERE o.id = NEW.observation_id AND r.applied IS NOT 'applied';
+  SELECT RAISE(ABORT, 'evidence must be collected again') FROM observations o
+    WHERE o.id = NEW.observation_id AND NEW.question_version - o.question_version <> (
+      SELECT count(*) FROM carried_versions c WHERE c.goal_id = o.goal_id AND c.question_id = o.question_id
+        AND c.version > o.question_version AND c.version <= NEW.question_version);
+END;
+-- The identity of a run is fixed, a revoked run stays revoked, a lost or ended run stays so,
+-- and a result is settled at most once.
+CREATE TRIGGER runs_no_delete BEFORE DELETE ON runs BEGIN SELECT RAISE(ABORT, 'append only'); END;
+CREATE TRIGGER runs_fixed BEFORE UPDATE ON runs
+WHEN (NEW.id, NEW.intent_id, NEW.goal_id, NEW.executor, NEW.principal, NEW.access, NEW.owner, NEW.authority_version, NEW.input_snapshot, NEW.claimed_at)
+    IS NOT (OLD.id, OLD.intent_id, OLD.goal_id, OLD.executor, OLD.principal, OLD.access, OLD.owner, OLD.authority_version, OLD.input_snapshot, OLD.claimed_at)
+  OR (OLD.model IS NOT NULL AND NEW.model IS NOT OLD.model)
+  OR (OLD.status = 'void' AND NEW.status <> 'void')
+  OR (OLD.lost_at IS NOT NULL AND NEW.lost_at IS NOT OLD.lost_at)
+  OR (OLD.ended_at IS NOT NULL AND (NEW.status, NEW.ended_at, NEW.lost_at, NEW.report, NEW.usage, NEW.model)
+    IS NOT (OLD.status, OLD.ended_at, OLD.lost_at, OLD.report, OLD.usage, OLD.model))
+  OR (OLD.ended_at IS NOT NULL AND OLD.applied IS NOT 'pending' AND (NEW.applied, NEW.reason) IS NOT (OLD.applied, OLD.reason))
+BEGIN SELECT RAISE(ABORT, 'run is immutable'); END;
+-- After registration only status and reason of an intent change, and status never goes back.
+CREATE TRIGGER intents_no_delete BEFORE DELETE ON intents BEGIN SELECT RAISE(ABORT, 'append only'); END;
+CREATE TRIGGER intents_fixed BEFORE UPDATE ON intents
+WHEN (NEW.seq, NEW.id, NEW.goal_id, NEW.branch_id, NEW.decision_id, NEW.dedupe_key, NEW.purpose, NEW.mode, NEW.executor, NEW.access,
+      NEW.body, NEW.definition, NEW.context, NEW.policy_version, NEW.retry_of, NEW.ticket_id)
+  IS NOT (OLD.seq, OLD.id, OLD.goal_id, OLD.branch_id, OLD.decision_id, OLD.dedupe_key, OLD.purpose, OLD.mode, OLD.executor, OLD.access,
+      OLD.body, OLD.definition, OLD.context, OLD.policy_version, OLD.retry_of, OLD.ticket_id)
+  OR (OLD.status IN ('stale','void') AND NEW.status <> OLD.status)
+  OR (OLD.status <> 'open' AND NEW.status = 'open')
+  OR (OLD.status = 'done' AND NEW.status = 'claimed')
+BEGIN SELECT RAISE(ABORT, 'intent is immutable'); END;
+-- A snapshot can only lose its claim to a complete lineage.
+CREATE TRIGGER snapshots_no_delete BEFORE DELETE ON snapshots BEGIN SELECT RAISE(ABORT, 'append only'); END;
+CREATE TRIGGER snapshots_fixed BEFORE UPDATE ON snapshots
+WHEN (NEW.goal_id, NEW.id, NEW.origin) IS NOT (OLD.goal_id, OLD.id, OLD.origin) OR NEW.lineage_complete > OLD.lineage_complete
+BEGIN SELECT RAISE(ABORT, 'snapshot is immutable'); END;
+-- Either the old or the new dispatch is active. Old Store code is bound by this as well.
+CREATE TRIGGER dispatch_switch BEFORE INSERT ON dispatch_log BEGIN
+  SELECT RAISE(ABORT, 'already in this mode') FROM dispatch WHERE mode = NEW.mode;
+  SELECT RAISE(ABORT, 'legacy assignments unresolved') WHERE NEW.mode = 'ledger' AND EXISTS (
+    SELECT 1 FROM assignments WHERE status IN ('queued','claimed','unknown'));
+  SELECT RAISE(ABORT, 'runs unresolved') WHERE NEW.mode = 'legacy' AND EXISTS (
+    SELECT 1 FROM runs WHERE ended_at IS NULL);
+END;
+CREATE TRIGGER assignments_gate BEFORE UPDATE OF status ON assignments
+WHEN NEW.status = 'claimed' AND OLD.status <> 'claimed' AND (SELECT mode FROM dispatch) = 'ledger'
+BEGIN SELECT RAISE(IGNORE); END;
+-- A writer excludes other readers and writers. A lost reader does not block a writer;
+-- an unreconciled writer blocks both.
+CREATE TRIGGER runs_gate BEFORE INSERT ON runs BEGIN
+  SELECT RAISE(ABORT, 'legacy dispatch active') FROM dispatch WHERE mode <> 'ledger';
+  SELECT RAISE(ABORT, 'workspace busy') WHERE EXISTS (
+    SELECT 1 FROM runs WHERE ended_at IS NULL AND (
+      (NEW.access <> 'none' AND access = 'write')
+      OR (NEW.access = 'write' AND access = 'read' AND lost_at IS NULL)));
+END;
+`
+
+const FORMAT = 1
+const MIGRATION_ATTEMPTS = 3
+const LEGACY_TABLES = ['tickets', 'assignments', 'conflicts'] as const
+
+export interface Database {
+  readonly path: string
+  readonly sql: DatabaseSync
+  // BEGIN IMMEDIATE; rolls back when the body throws; refuses to nest.
+  tx<T>(body: () => T): T
+  close(): void
+}
+
+// Open the project database, creating or migrating it to the current format.
+export function openDatabase(path: string, options: { readonly busyTimeoutMs?: number } = {}): Database {
+  const sql = new DatabaseSync(path)
+  const database: Database = {
+    path, sql,
+    tx(body) {
+      if (sql.isTransaction) throw new Error('Nested transaction')
+      sql.exec('BEGIN IMMEDIATE')
+      try {
+        const result = body()
+        sql.exec('COMMIT')
+        return result
+      } catch (error) {
+        if (sql.isTransaction) sql.exec('ROLLBACK')
+        throw error
+      }
+    },
+    close: () => sql.close(),
+  }
+  try {
+    sql.exec(`PRAGMA busy_timeout = ${Math.trunc(options.busyTimeoutMs ?? 5000)}`)
+    // Before anything that writes: a newer format must be left exactly as it is.
+    format(sql)
+    sql.exec('PRAGMA journal_mode = WAL')
+    sql.exec('PRAGMA foreign_keys = ON')
+    sql.exec('PRAGMA synchronous = FULL')
+    migrate(database)
+    return database
+  } catch (error) {
+    sql.close()
+    throw error
+  }
+}
+
+function format(sql: DatabaseSync): number {
+  const version = pragma(sql, 'user_version')
+  if (version > FORMAT) throw new Error(`Database format ${version} is newer than this program`)
+  return version
+}
+
+function pragma(sql: DatabaseSync, name: 'user_version' | 'data_version'): number {
+  return num(sql.prepare('PRAGMA ' + name).get()?.[name])
+}
+
+function hasLegacyTables(sql: DatabaseSync): boolean {
+  return sql.prepare(`SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'tickets'`).get() !== undefined
+}
+
+// An old database is backed up first. data_version is only comparable on one connection, so the
+// backup, the lock and both readings happen on this one: an unchanged value under the write lock
+// proves that the backup holds every commit made before it.
+function migrate(database: Database): void {
+  const { sql, tx } = database
+  for (let attempt = 0; attempt < MIGRATION_ATTEMPTS; attempt++) {
+    if (format(sql) === FORMAT) return
+    const seen = pragma(sql, 'data_version')
+    const backup = hasLegacyTables(sql) ? backUp(database) : undefined
+    let done = false
+    try {
+      done = tx(() => {
+        if (format(sql) === FORMAT) return false
+        if (pragma(sql, 'data_version') !== seen) return false
+        if (backup !== undefined) verifyBackup(sql, backup)
+        sql.exec(SCHEMA)
+        sql.exec(LEDGER_SCHEMA)
+        sql.exec('PRAGMA user_version = ' + FORMAT)
+        return true
+      })
+    } finally {
+      // Kept only when this connection migrated: otherwise it is outdated or unnecessary.
+      if (!done && backup !== undefined) rmSync(backup, { force: true })
+    }
+    if (done) return
+  }
+  if (format(sql) !== FORMAT) throw new Error('Database kept changing during migration; the old format is kept')
+}
+
+function backUp({ path, sql }: Database): string {
+  const stamp = new Date().toISOString().replace(/[-:.]/g, '')
+  const backup = `${path}.${stamp}-${randomBytes(3).toString('hex')}.bak`
+  try {
+    sql.exec(`VACUUM INTO '${backup.replaceAll("'", "''")}'`)
+    for (const target of [backup, dirname(backup)]) flush(target)
+    return backup
+  } catch (error) {
+    rmSync(backup, { force: true })
+    throw error
+  }
+}
+
+function flush(path: string): void {
+  const file = openSync(path, 'r')
+  try {
+    fsyncSync(file)
+  } finally {
+    closeSync(file)
+  }
+}
+
+function verifyBackup(sql: DatabaseSync, backup: string): void {
+  const copy = new DatabaseSync(backup, { readOnly: true })
+  try {
+    if (copy.prepare('PRAGMA integrity_check').get()?.['integrity_check'] !== 'ok') throw new Error('Backup is damaged')
+    for (const table of LEGACY_TABLES) {
+      const [rows, copied] = [sql, copy].map(db => num(db.prepare(`SELECT count(*) AS n FROM ${table}`).get()?.['n']))
+      if (rows !== copied) throw new Error('Backup does not match the database: ' + table)
+    }
+  } finally {
+    copy.close()
+  }
+}
+
 export class Store {
+  readonly #database: Database
+  readonly #owned: boolean
   readonly #db: DatabaseSync
   readonly #now: () => number
   readonly #transition: (ticket: Ticket, report: Report) => Ticket
 
-  constructor(path: string, options: StoreOptions = {}) {
+  // Given a path, the store opens and owns the database. A shared one stays open on close().
+  constructor(source: string | Database, options: StoreOptions = {}) {
     this.#now = options.now ?? Date.now
     this.#transition = options.transition ?? accept
-    this.#db = new DatabaseSync(path)
-    this.#db.exec(`PRAGMA busy_timeout = ${Math.trunc(options.busyTimeoutMs ?? 5000)}`)
-    this.#db.exec('PRAGMA journal_mode = WAL')
-    this.#db.exec('PRAGMA foreign_keys = ON')
-    this.#db.exec('PRAGMA synchronous = FULL')
-    this.#tx(() => this.#db.exec(SCHEMA))
+    this.#owned = typeof source === 'string'
+    this.#database = typeof source !== 'string' ? source
+      : openDatabase(source, options.busyTimeoutMs === undefined ? {} : { busyTimeoutMs: options.busyTimeoutMs })
+    this.#db = this.#database.sql
   }
 
   close() {
-    this.#db.close()
+    if (this.#owned) this.#database.close()
   }
 
   // Save a new ticket and enqueue its first assignment in one transaction.
@@ -289,15 +683,7 @@ export class Store {
   }
 
   #tx<T>(body: () => T): T {
-    this.#db.exec('BEGIN IMMEDIATE')
-    try {
-      const result = body()
-      this.#db.exec('COMMIT')
-      return result
-    } catch (error) {
-      if (this.#db.isTransaction) this.#db.exec('ROLLBACK')
-      throw error
-    }
+    return this.#database.tx(body)
   }
 }
 
@@ -325,7 +711,7 @@ function num(value: SQLOutputValue | undefined): number {
 }
 
 // Stable JSON with sorted keys, so field order does not turn a repeat into a conflict.
-function canonical(value: unknown): string {
+export function canonical(value: unknown): string {
   return JSON.stringify(value, (_key, item: unknown) => {
     if (typeof item !== 'object' || item === null || Array.isArray(item)) return item
     return Object.fromEntries(Object.entries(item).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)))
