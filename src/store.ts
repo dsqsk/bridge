@@ -1,8 +1,9 @@
-import { randomBytes } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import { closeSync, fsyncSync, openSync, rmSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { DatabaseSync, type SQLOutputValue } from 'node:sqlite'
-import { accept, escalate, pending, type Report, type Ticket } from './core/review.ts'
+import { accept, escalate, pending, resume, type Report, type Ruling, type Ticket } from './core/review.ts'
+import { completeBasis, type Basis } from './lock.ts'
 
 // Durable tickets and assignments on one SQLite file. Every write runs in a single
 // IMMEDIATE transaction and compares the expected ticket version, so a stale writer,
@@ -12,8 +13,10 @@ import { accept, escalate, pending, type Report, type Ticket } from './core/revi
 //   queued -> claimed -> reported
 //                     -> failed   (executor error or cancellation; reason kept, never re-queued)
 //                     -> unknown  (claimed before a restart; needs a human, never re-queued)
+//   unknown           -> failed   (a user confirmed that the process has ended)
 //   queued | claimed  -> void     (the ticket moved on, e.g. user cancel; late reports refused)
 // An assignment ID is enqueued at most once, so nothing is ever re-dispatched automatically.
+// Separately from its status, a claimed assignment holds the workspace until its end is recorded.
 
 export type AssignmentStatus = 'queued' | 'claimed' | 'reported' | 'failed' | 'unknown' | 'void'
 
@@ -40,6 +43,54 @@ export interface Conflict {
 }
 
 export type ReportOutcome = Stored & { readonly outcome: 'accepted' | 'duplicate' }
+
+// Something that may still be at work in the workspace.
+export interface Occupant {
+  readonly id: string
+  readonly access: 'read' | 'write'
+  // False when nobody can tell whether it is still running.
+  readonly watched: boolean
+}
+export interface OccupantDetails extends Occupant {
+  // The ticket or goal it belongs to.
+  readonly of: string
+  readonly executor: string
+  readonly since: number
+}
+
+// A user's decision about a ticket. The same command number with the same content counts once.
+interface UserCommand {
+  readonly commandId: string
+  readonly principal: string
+}
+export interface ResumeCommand extends UserCommand {
+  readonly taskId: string
+  // The version the user saw.
+  readonly version: number
+  readonly ruling: Ruling
+}
+export interface ReconcileCommand extends UserCommand {
+  readonly assignmentId: string
+  readonly basis: Basis
+}
+type Done = Stored & { readonly outcome: 'accepted' | 'duplicate' }
+type ResumeRefusal =
+  | Stored & { readonly outcome: 'stale_version' }
+  | Stored & { readonly outcome: 'not_allowed', readonly reason: string }
+  // These runs of the ticket have to be confirmed as ended first.
+  | Stored & { readonly outcome: 'needs_reconcile', readonly unended: readonly string[] }
+  | { readonly outcome: 'unknown_ticket' }
+type ReconcileRefusal = { readonly outcome: 'unknown_assignment' | 'basis_required' | 'still_running' | 'not_open' }
+export type ResumeResult = Done | ResumeRefusal | { readonly outcome: 'conflict' }
+export type ReconcileResult = Done | ReconcileRefusal | { readonly outcome: 'conflict' }
+export interface RulingRecord {
+  readonly commandId: string
+  readonly kind: 'resume' | 'reconcile'
+  readonly principal: string
+  readonly ticketVersion: number
+  readonly body: unknown
+  readonly at: number
+}
 
 export class VersionConflict extends Error {
   constructor(taskId: string) {
@@ -356,7 +407,43 @@ CREATE TRIGGER runs_gate BEFORE INSERT ON runs BEGIN
 END;
 `
 
-const FORMAT = 1
+// Format 2: old tickets and goals share one rule for who may touch the workspace, instead of taking
+// turns. dispatch_log stays as history and is no longer written.
+const FORMAT2 = `
+DROP TRIGGER dispatch_switch; DROP TRIGGER assignments_gate; DROP TRIGGER runs_gate; DROP VIEW dispatch;
+ALTER TABLE assignments ADD COLUMN access TEXT CHECK (access IN ('read','write'));
+ALTER TABLE assignments ADD COLUMN ended_at INTEGER;
+ALTER TABLE tickets ADD COLUMN baseline TEXT;
+-- Everything that may still be at work in the workspace, whoever started it. Without a recorded access
+-- it counts as writing. Not watched: nobody can tell whether it is still running.
+CREATE VIEW occupancy AS
+  SELECT 'run' AS source, CAST(id AS TEXT) AS id, access, lost_at IS NULL AS watched
+    FROM runs WHERE ended_at IS NULL AND access <> 'none'
+  UNION ALL
+  SELECT 'assignment', id, COALESCE(access, 'write'), status = 'claimed' FROM assignments
+    WHERE claimed_at IS NOT NULL AND ended_at IS NULL AND status IN ('claimed','unknown','void');
+-- A writer excludes everybody, also when nobody watches it. A reader nobody watches cannot change
+-- anything and does not block a writer.
+CREATE TRIGGER runs_gate BEFORE INSERT ON runs WHEN NEW.access <> 'none' BEGIN
+  SELECT RAISE(ABORT, 'workspace busy') WHERE EXISTS (SELECT 1 FROM occupancy
+    WHERE access = 'write' OR (NEW.access = 'write' AND watched));
+END;
+CREATE TRIGGER assignments_gate BEFORE UPDATE OF status ON assignments
+WHEN NEW.status = 'claimed' AND OLD.status <> 'claimed' AND EXISTS (SELECT 1 FROM occupancy
+  WHERE access = 'write' OR (COALESCE(NEW.access, 'write') = 'write' AND watched))
+BEGIN SELECT RAISE(IGNORE); END;
+-- What users decided about stopped tickets, and which runs they confirmed as ended.
+CREATE TABLE rulings (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT, command_id TEXT NOT NULL UNIQUE, digest TEXT NOT NULL,
+  ticket_id TEXT NOT NULL REFERENCES tickets(id), ticket_version INTEGER NOT NULL,
+  kind TEXT NOT NULL CHECK (kind IN ('resume','reconcile')), principal TEXT NOT NULL,
+  body TEXT NOT NULL, outcome TEXT NOT NULL, at INTEGER NOT NULL
+) STRICT;
+CREATE TRIGGER rulings_no_update BEFORE UPDATE ON rulings BEGIN SELECT RAISE(ABORT, 'append only'); END;
+CREATE TRIGGER rulings_no_delete BEFORE DELETE ON rulings BEGIN SELECT RAISE(ABORT, 'append only'); END;
+`
+
+const FORMAT = 2
 const MIGRATION_ATTEMPTS = 3
 const LEGACY_TABLES = ['tickets', 'assignments', 'conflicts'] as const
 
@@ -365,25 +452,60 @@ export interface Database {
   readonly sql: DatabaseSync
   // BEGIN IMMEDIATE; rolls back when the body throws; refuses to nest.
   tx<T>(body: () => T): T
+  // One transaction around several of them: inside, each tx is a savepoint.
+  atomic<T>(body: () => T): T
   close(): void
 }
 
 // Open the project database, creating or migrating it to the current format.
 export function openDatabase(path: string, options: { readonly busyTimeoutMs?: number } = {}): Database {
   const sql = new DatabaseSync(path)
+  let atomic = false
+  let names = 0
+  const outermost = <T>(body: () => T): T => {
+    sql.exec('BEGIN IMMEDIATE')
+    try {
+      const result = body()
+      sql.exec('COMMIT')
+      return result
+    } catch (error) {
+      if (sql.isTransaction) sql.exec('ROLLBACK')
+      throw error
+    }
+  }
+  const savepoint = <T>(body: () => T): T => {
+    const name = 'nested_' + ++names
+    sql.exec('SAVEPOINT ' + name)
+    try {
+      const result = body()
+      sql.exec('RELEASE ' + name)
+      return result
+    } catch (error) {
+      if (sql.isTransaction) sql.exec(`ROLLBACK TO ${name}; RELEASE ${name}`)
+      throw error
+    }
+  }
   const database: Database = {
     path, sql,
     tx(body) {
-      if (sql.isTransaction) throw new Error('Nested transaction')
-      sql.exec('BEGIN IMMEDIATE')
-      try {
-        const result = body()
-        sql.exec('COMMIT')
-        return result
-      } catch (error) {
-        if (sql.isTransaction) sql.exec('ROLLBACK')
-        throw error
+      if (atomic) {
+        // After a serious error SQLite may have ended the transaction on its own.
+        if (!sql.isTransaction) throw new Error('Transaction lost')
+        return savepoint(body)
       }
+      if (sql.isTransaction) throw new Error('Nested transaction')
+      return outermost(body)
+    },
+    atomic(body) {
+      if (sql.isTransaction) throw new Error('Nested transaction')
+      return outermost(() => {
+        atomic = true
+        try {
+          return body()
+        } finally {
+          atomic = false
+        }
+      })
     },
     close: () => sql.close(),
   }
@@ -431,8 +553,11 @@ function migrate(database: Database): void {
         if (format(sql) === FORMAT) return false
         if (pragma(sql, 'data_version') !== seen) return false
         if (backup !== undefined) verifyBackup(sql, backup)
-        sql.exec(SCHEMA)
-        sql.exec(LEDGER_SCHEMA)
+        if (format(sql) === 0) {
+          sql.exec(SCHEMA)
+          sql.exec(LEDGER_SCHEMA)
+        }
+        sql.exec(FORMAT2)
         sql.exec('PRAGMA user_version = ' + FORMAT)
         return true
       })
@@ -480,6 +605,14 @@ function verifyBackup(sql: DatabaseSync, backup: string): void {
   }
 }
 
+// Leaves out what the trigger would refuse, so a writer at the head of the queue does not hide a
+// review that may run now. The trigger still has the last word.
+const CLAIMABLE = `
+  SELECT a.id FROM assignments a WHERE a.status = 'queued'
+    AND NOT EXISTS (SELECT 1 FROM assignments b WHERE b.executor = a.executor AND b.status = 'claimed')
+    AND NOT EXISTS (SELECT 1 FROM occupancy o
+      WHERE o.access = 'write' OR (COALESCE(a.access, 'write') = 'write' AND o.watched))`
+
 export class Store {
   readonly #database: Database
   readonly #owned: boolean
@@ -501,11 +634,12 @@ export class Store {
     if (this.#owned) this.#database.close()
   }
 
-  // Save a new ticket and enqueue its first assignment in one transaction.
-  create(ticket: Ticket): Stored {
+  // Save a new ticket and enqueue its first assignment in one transaction. The baseline is the
+  // workspace snapshot it starts from; saved here, two submissions cannot mix theirs up.
+  create(ticket: Ticket, baseline?: string): Stored {
     return this.#tx(() => {
-      this.#db.prepare('INSERT INTO tickets (id, version, state, body) VALUES (?, 1, ?, ?)')
-        .run(ticket.task.id, ticket.state, JSON.stringify(ticket))
+      this.#db.prepare('INSERT INTO tickets (id, version, state, body, baseline) VALUES (?, 1, ?, ?, ?)')
+        .run(ticket.task.id, ticket.state, JSON.stringify(ticket), baseline ?? null)
       this.#enqueue(ticket)
       return this.#read(ticket.task.id)!
     })
@@ -513,6 +647,12 @@ export class Store {
 
   read(taskId: string): Stored | undefined {
     return this.#read(taskId)
+  }
+
+  // Undefined for tickets of older programs, which kept it in a file.
+  baseline(taskId: string): string | undefined {
+    const row = this.#db.prepare('SELECT baseline FROM tickets WHERE id = ?').get(taskId)
+    return nullable(row?.['baseline'], str) ?? undefined
   }
 
   assignment(id: string): Assignment | undefined {
@@ -533,19 +673,14 @@ export class Store {
       }))
   }
 
-  // Atomically take the oldest queued assignment. An executor holds at most one
-  // claimed assignment at a time. Returns undefined when nothing can be claimed.
+  // Atomically take the oldest queued assignment that the workspace has room for. An executor holds
+  // at most one claimed assignment at a time. Returns undefined when nothing can be claimed.
   claim(owner: string, executor?: string): Assignment | undefined {
     if (!owner.trim()) throw new Error('Empty owner')
     return this.#tx(() => {
       const row = this.#db.prepare(`
         UPDATE assignments SET status = 'claimed', owner = ?, claimed_at = ?
-        WHERE id = (
-          SELECT a.id FROM assignments a
-          WHERE a.status = 'queued' AND (? IS NULL OR a.executor = ?)
-            AND NOT EXISTS (SELECT 1 FROM assignments b WHERE b.executor = a.executor AND b.status = 'claimed')
-          ORDER BY a.seq LIMIT 1)
-        AND status = 'queued'
+        WHERE id = (${CLAIMABLE} AND (? IS NULL OR a.executor = ?) ORDER BY a.seq LIMIT 1) AND status = 'queued'
         RETURNING *`).get(owner, this.#now(), executor ?? null, executor ?? null)
       return row && toAssignment(row)
     })
@@ -555,40 +690,41 @@ export class Store {
   // in one transaction. A byte-identical repeat returns the stored result unchanged;
   // a different report for the same assignment is quarantined and refused.
   report(report: Report): ReportOutcome {
+    const result = this.receive(report)
+    if (result.outcome === 'conflict') throw new ReportConflict(report.assignmentId)
+    return result
+  }
+
+  // report() with the refusal as a value. Within a larger transaction this is the one to use: an error
+  // that leaves the transaction would take the record of the refusal with it.
+  receive(report: Report): ReportOutcome | { readonly outcome: 'conflict' } {
     const body = canonical(report)
-    let conflict: string | undefined
-    const result = this.#tx((): ReportOutcome | undefined => {
+    return this.#tx(() => {
+      const refuse = (reason: string) => {
+        this.#conflict(report.assignmentId, body, reason)
+        return { outcome: 'conflict' } as const
+      }
       const current = this.assignment(report.assignmentId)
       if (!current) throw new Error('Unknown assignment')
-      const prior = this.#db.prepare('SELECT report FROM assignments WHERE id = ?').get(current.id)?.['report']
       if (current.status === 'reported') {
+        const prior = this.#db.prepare('SELECT report FROM assignments WHERE id = ?').get(current.id)?.['report']
         if (prior === body) return { ...this.#read(current.taskId)!, outcome: 'duplicate' }
-        conflict = 'different report for a reported assignment'
-        return undefined
+        return refuse('different report for a reported assignment')
       }
-      if (report.executor !== current.executor) {
-        conflict = 'executor does not match assignment'
-        return undefined
-      }
-      if (current.status !== 'claimed' && current.status !== 'unknown') {
-        throw new Error('Assignment not active: ' + current.status)
-      }
+      if (report.executor !== current.executor) return refuse('executor does not match assignment')
+      // Once the outcome is unknown, nobody can say whose content the workspace holds.
+      if (current.status === 'unknown') throw new Error('Unexpected assignment: outcome unknown, its end has to be confirmed')
+      if (current.status !== 'claimed') throw new Error('Assignment not active: ' + current.status)
 
       // Mark the report first: if the transition or a later write fails,
       // the rollback has to undo this row too.
-      this.#db.prepare(`UPDATE assignments SET status = 'reported', report = ? WHERE id = ?`)
-        .run(body, current.id)
+      this.#db.prepare(`UPDATE assignments SET status = 'reported', report = ?, ended_at = ? WHERE id = ?`)
+        .run(body, this.#now(), current.id)
       const stored = this.#read(current.taskId)!
       const next = this.#transition(stored.ticket, report)
       this.#write(current.taskId, stored.version, next)
       return { ...this.#read(current.taskId)!, outcome: 'accepted' }
     })
-    if (result) return result
-    this.#tx(() => {
-      this.#db.prepare('INSERT INTO conflicts (assignment_id, report, reason, at) VALUES (?, ?, ?, ?)')
-        .run(report.assignmentId, body, conflict!, this.#now())
-    })
-    throw new ReportConflict(report.assignmentId)
   }
 
   // Conditional update for engine-made transitions such as a user cancel.
@@ -607,11 +743,133 @@ export class Store {
     if (!reason.trim()) throw new Error('Empty reason')
     return this.#tx(() => {
       const row = this.#db.prepare(`
-        UPDATE assignments SET status = 'failed', reason = ?
-        WHERE id = ? AND status IN ('claimed', 'unknown') RETURNING *`).get(reason, assignmentId)
+        UPDATE assignments SET status = 'failed', reason = ?, ended_at = ?
+        WHERE id = ? AND status = 'claimed' RETURNING *`).get(reason, this.#now(), assignmentId)
       if (!row) throw new Error('Assignment not active')
       return toAssignment(row)
     })
+  }
+
+  // The executor of this assignment has returned. Being told to stop is not enough. No effect on an
+  // assignment that is still claimed or unknown.
+  ended(assignmentId: string): void {
+    this.#tx(() => {
+      this.#db.prepare(`UPDATE assignments SET ended_at = ? WHERE id = ? AND ended_at IS NULL AND claimed_at IS NOT NULL
+        AND status IN ('void', 'reported', 'failed')`).run(this.#now(), assignmentId)
+    })
+  }
+
+  // Everything that may still be at work in the workspace: assignments by their id, runs of goals as run:<id>.
+  unended(): Occupant[] {
+    return this.#db.prepare(`SELECT CASE source WHEN 'run' THEN 'run:' || id ELSE id END AS name, access, watched
+      FROM occupancy ORDER BY source, id`).all()
+      .map(row => ({ id: str(row['name']), access: str(row['access']) as Occupant['access'], watched: num(row['watched']) === 1 }))
+  }
+
+  // The same with what a user needs to know to find out whether it has ended.
+  occupants(): OccupantDetails[] {
+    const about = this.#db.prepare(`SELECT 'run:' || id AS name, goal_id AS owner, executor, claimed_at FROM runs
+      UNION ALL SELECT id, task_id, executor, claimed_at FROM assignments`).all()
+    return this.unended().map(item => {
+      const row = about.find(other => other['name'] === item.id)!
+      return { ...item, of: str(row['owner']), executor: str(row['executor']), since: num(row['claimed_at']) }
+    })
+  }
+
+  // Writing that has not ended or not even begun, of tickets and goals alike. New work next to it may
+  // find the workspace changed.
+  unfinishedWrites(): string[] {
+    const waiting = this.#db.prepare(`SELECT id FROM assignments WHERE status = 'queued' AND COALESCE(access, 'write') = 'write'
+      UNION ALL SELECT id FROM intents WHERE status = 'open' AND access = 'write'`).all().map(row => str(row['id']))
+    return [...waiting, ...this.unended().filter(item => item.access === 'write').map(item => item.id)]
+  }
+
+  // Every assignment that ever began to write, oldest first.
+  writes(): Assignment[] {
+    return this.#db.prepare(`SELECT * FROM assignments WHERE claimed_at IS NOT NULL AND COALESCE(access, 'write') = 'write'
+      ORDER BY claimed_at, seq`).all().map(toAssignment)
+  }
+
+  // Tickets that wait for a user.
+  stopped(): Stored[] {
+    return this.#db.prepare(`SELECT id FROM tickets WHERE state = 'needs_human' ORDER BY rowid`).all().map(row => this.#read(str(row['id']))!)
+  }
+
+  // Continues a stopped ticket as the user decided. Only an accepted ruling is recorded, so a refused
+  // command can be sent again under the same number.
+  resume(command: ResumeCommand): ResumeResult {
+    const { taskId, version, ruling } = command
+    return this.#command<ResumeRefusal>('resume', command, { taskId, version, ruling }, () => {
+      const stored = this.#read(taskId)
+      if (!stored) return { outcome: 'unknown_ticket' }
+      if (stored.version !== version) return { ...stored, outcome: 'stale_version' }
+      const unended = this.#db.prepare(`SELECT o.id FROM occupancy o JOIN assignments a ON o.source = 'assignment' AND a.id = o.id
+        WHERE a.task_id = ? ORDER BY a.seq`).all(taskId).map(row => str(row['id']))
+      if (unended.length > 0) return { outcome: 'needs_reconcile', unended, ...stored }
+      let next: Ticket
+      try {
+        next = resume(stored.ticket, ruling)
+      } catch (error) {
+        return { outcome: 'not_allowed', reason: (error as Error).message, ...stored }
+      }
+      this.#write(taskId, version, next)
+      return { taskId, body: ruling }
+    })
+  }
+
+  // A user confirms that the process of an assignment has ended. It proves nothing about the work and
+  // permits nothing: the ticket stays where it is.
+  reconcile(command: ReconcileCommand): ReconcileResult {
+    const { assignmentId, basis } = command
+    return this.#command<ReconcileRefusal>('reconcile', command, { assignmentId, basis }, () => {
+      if (!completeBasis(basis)) return { outcome: 'basis_required' }
+      const current = this.assignment(assignmentId)
+      if (!current) return { outcome: 'unknown_assignment' }
+      if (current.status === 'claimed') return { outcome: 'still_running' }
+      const open = this.#db.prepare(`SELECT 1 FROM occupancy WHERE source = 'assignment' AND id = ?`).get(assignmentId)
+      if (!open) return { outcome: 'not_open' }
+      this.#db.prepare(`UPDATE assignments SET status = CASE status WHEN 'unknown' THEN 'failed' ELSE status END, ended_at = ? WHERE id = ?`)
+        .run(this.#now(), assignmentId)
+      const { process, ownership, effects } = basis
+      return { taskId: current.taskId, body: { assignmentId, basis: { process, ownership, effects } } }
+    })
+  }
+
+  rulings(taskId: string): RulingRecord[] {
+    return this.#db.prepare('SELECT * FROM rulings WHERE ticket_id = ? ORDER BY seq').all(taskId).map(row => ({
+      commandId: str(row['command_id']), kind: str(row['kind']) as RulingRecord['kind'], principal: str(row['principal']),
+      ticketVersion: num(row['ticket_version']), body: JSON.parse(str(row['body'])) as unknown, at: num(row['at']),
+    }))
+  }
+
+  // Runs a user command once. The body changes the ticket and names it, or returns why it refuses.
+  #command<Refused extends { readonly outcome: string }>(
+    kind: RulingRecord['kind'], { commandId, principal }: UserCommand, content: object,
+    body: () => Refused | { readonly taskId: string, readonly body: unknown },
+  ): Refused | Done | { readonly outcome: 'conflict' } {
+    if (!commandId.trim() || !principal.trim()) throw new Error('Empty command number or user')
+    const text = canonical({ kind, principal, ...content })
+    const digest = createHash('sha256').update(text).digest('hex')
+    return this.#tx(() => {
+      const prior = this.#db.prepare('SELECT digest, outcome FROM rulings WHERE command_id = ?').get(commandId)
+      if (prior) {
+        if (prior['digest'] === digest) return { ...JSON.parse(str(prior['outcome'])) as Stored, outcome: 'duplicate' as const }
+        this.#conflict('command:' + commandId, text, 'different content for a recorded command')
+        return { outcome: 'conflict' as const }
+      }
+      const result = body()
+      if ('outcome' in result) return result
+      const stored = this.#read(result.taskId)!
+      this.#db.prepare(`INSERT INTO rulings (command_id, digest, ticket_id, ticket_version, kind, principal, body, outcome, at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+        .run(commandId, digest, result.taskId, stored.version, kind, principal, JSON.stringify(result.body), JSON.stringify(stored), this.#now())
+      return { ...stored, outcome: 'accepted' as const }
+    })
+  }
+
+  #conflict(assignmentId: string, report: string, reason: string) {
+    this.#db.prepare('INSERT INTO conflicts (assignment_id, report, reason, at) VALUES (?, ?, ?, ?)')
+      .run(assignmentId, report, reason, this.#now())
   }
 
   // Call once at engine start-up, before any claim. Assignments that were claimed
@@ -677,9 +935,9 @@ export class Store {
     if (!next) return
     // INSERT OR IGNORE: an assignment that already exists in any status is never re-queued.
     this.#db.prepare(`
-      INSERT OR IGNORE INTO assignments (id, seq, task_id, executor, status)
-      VALUES (?, (SELECT COALESCE(MAX(seq), 0) + 1 FROM assignments), ?, ?, 'queued')`)
-      .run(next.assignmentId, ticket.task.id, next.executor)
+      INSERT OR IGNORE INTO assignments (id, seq, task_id, executor, status, access)
+      VALUES (?, (SELECT COALESCE(MAX(seq), 0) + 1 FROM assignments), ?, ?, 'queued', ?)`)
+      .run(next.assignmentId, ticket.task.id, next.executor, ticket.state === 'authoring' ? 'write' : 'read')
   }
 
   #tx<T>(body: () => T): T {

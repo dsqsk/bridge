@@ -58,6 +58,10 @@ const write = (workspace: string, body: string) => () => {
   writeFileSync(join(workspace, 'src', 'export.ts'), body)
   return { kind: 'submitted', artifact: { kind: 'code', snapshot: 'author-says-v1', evidence: ['src/export.ts'] } }
 }
+// The user confirms that a run nobody watches has ended.
+const basis = { process: '已确认结束', ownership: '没有留下改动', effects: '没有外部操作' }
+const confirm = (runtime: Runtime, assignmentId: string) =>
+  assert.equal(runtime.reconcile('kun', 'confirm-' + assignmentId, { assignmentId }, basis).outcome, 'accepted')
 const verdict = (v: 'pass' | 'revise' | 'dispute', note = 'src/export.ts#L1') => (work: Work) => {
   assert.equal(work.role, 'reviewer')
   return { kind: 'reviewed', snapshot: work.role === 'reviewer' ? work.artifact.snapshot : '', verdict: v, evidence: [note] }
@@ -410,7 +414,12 @@ test('an authoring run stranded by a crash during recovery goes to a human while
   assert.equal(side.claim('old', 'author')?.id, 't/1')
   assert.equal(side.recover()[0]?.id, 't/1')
   // The engine started after that recovery claimed u/1 and died mid-run too.
-  assert.equal(side.claim('old-2', 'author')?.id, 'u/1')
+  // That was possible before format 2. Now the database refuses while the end of t/1 is not known.
+  assert.equal(side.claim('old-2', 'author'), undefined)
+  const db = new DatabaseSync(join(where.stateDir, 'bridge.db'))
+  const gate = String(db.prepare(`SELECT sql FROM sqlite_schema WHERE name = 'assignments_gate'`).get()!['sql'])
+  db.exec(`DROP TRIGGER assignments_gate; UPDATE assignments SET status = 'claimed', owner = 'old-2', claimed_at = 1 WHERE id = 'u/1'; ${gate}`)
+  db.close()
   await previous.close()
 
   const author = mock('author', [write(where.workspace, 'v1\n')])
@@ -427,6 +436,11 @@ test('an authoring run stranded by a crash during recovery goes to a human while
   }), /Unexpected assignment/)
   assert.equal(runtime.read('t')!.ticket.state, 'needs_human')
 
+  assert.equal((await runtime.step()).status, 'idle', 'both may still be writing')
+  confirm(runtime, 't/1')
+  assert.equal((await runtime.step()).status, 'idle')
+  confirm(runtime, 'u/1')
+  assert.deepEqual([runtime.read('t')!.version, runtime.read('u')!.version], [2, 2])
   const step = await runtime.step()
   assert.equal(step.status === 'accepted' && step.assignmentId, 'v/1', 'other queued work runs')
   assert.equal(author.works.length, 1, 't/1 and u/1 never run again')
@@ -458,6 +472,9 @@ test('recovery leaves a cancelled ticket with a stranded unknown assignment alon
   assert.equal(runtime.read('t')!.ticket.state, 'cancelled')
   assert.equal(runtime.read('t')!.version, 2)
   assert.deepEqual(side.assignments('t').map(a => a.status), ['unknown'])
+  assert.equal((await runtime.step()).status, 'idle', 'it may still be writing')
+  confirm(runtime, 't/1')
+  assert.equal(runtime.read('t')!.version, 2)
   const step = await runtime.step()
   assert.equal(step.status === 'accepted' && step.assignmentId, 'u/1', 'other queued work runs')
   await runtime.close()
@@ -485,6 +502,8 @@ test('a run in flight when the engine died is marked unknown and handed to a hum
   assert.equal(t1.state, 'needs_human')
   assert.equal(t1.state === 'needs_human' && t1.reason, 'outcome unknown after restart')
 
+  assert.equal((await runtime.step()).status, 'idle', 'it may still be writing')
+  confirm(runtime, 't/1')
   const step = await runtime.step()
   assert.equal(step.status === 'accepted' && step.assignmentId, 'u/1', 'other work continues')
   assert.equal(author.works.length, 1, 't/1 never runs again')
@@ -549,7 +568,9 @@ test('state and workspace must be separate absolute directories', async t => {
 test('escalate moves only active tickets and keeps their history', () => {
   const ticket = open(task())
   const stopped = escalate(ticket, 'executor error (Error)')
-  assert.deepEqual(stopped, { state: 'needs_human', task: task(), history: [], revisions: 0, reason: 'executor error (Error)' })
+  assert.deepEqual(stopped, {
+    state: 'needs_human', task: task(), history: [], revisions: 0, reason: 'executor error (Error)', stop: { stage: 'authoring', cause: 'failed' },
+  })
   assert.throws(() => escalate(ticket, ' '), /Empty value/)
   assert.throws(() => escalate(stopped, 'again'), /Ticket not active/)
 })

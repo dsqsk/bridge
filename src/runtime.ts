@@ -1,14 +1,22 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { mkdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { link, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { isAbsolute, join, relative, resolve, sep } from 'node:path'
-import { createManifest, verifyManifest, type Manifest, type Verification } from './artifacts.ts'
-import type { Executor } from './core/executor.ts'
+import { createManifest, sealManifest, verifyManifest, type Issue, type Manifest, type Verification } from './artifacts.ts'
+import { Unconfirmed, type Executor, type Work } from './core/executor.ts'
 import {
-  cancel as cancelTicket, escalate, open as openTicket, pending,
-  type Report, type Task, type Ticket,
+  cancel as cancelTicket, escalate, open as openTicket, pending, stopOf,
+  type Report, type Ruling, type Task, type Ticket,
 } from './core/review.ts'
-import { dispatch } from './dispatch.ts'
-import { Store, type Assignment, type Stored } from './store.ts'
+import { dispatch, perform } from './dispatch.ts'
+import {
+  Ledger, type AppliedState, type Brief, type CheckRecord, type Claim, type Command, type CommandResult, type Outcome, type Ready,
+  type Run, type RunReason, type RunReport, type RunResult, type Stop, type View, type WaitReason,
+} from './ledger.ts'
+import { completeBasis, EngineLock, type Basis, type TakeOver } from './lock.ts'
+import type { Policy } from './policy.ts'
+import {
+  openDatabase, Store, type Assignment, type Database, type OccupantDetails, type ReconcileResult, type ResumeResult, type Stored,
+} from './store.ts'
 
 // The single local engine: it claims one stored assignment at a time, runs it through
 // the dispatcher, binds authored work to a snapshot manifest it computes itself, checks
@@ -25,6 +33,11 @@ import { Store, type Assignment, type Stored } from './store.ts'
 //
 // Evidence entries are references: the first word, up to an optional '#anchor', must
 // name a file of the snapshot under review (for example 'src/a.ts#L12 header missing').
+//
+// With a project, the engine also works on goals. The ledger decides what may start and what counts;
+// the engine runs it and adds what only it can see: whether the workspace is the one the work expects.
+// Tickets and goals take turns. Every change follows one order: files, then one transaction, then
+// memory, signals to executors and waking. Design: docs/reviews/B12-claude-r3.md.
 
 export interface RuntimeOptions {
   // Absolute directory for the engine's own state: bridge.db, manifests/, engine.lock.
@@ -37,6 +50,72 @@ export interface RuntimeOptions {
   readonly executors: readonly Executor[]
   // Name recorded on claims. Defaults to engine-<pid>.
   readonly owner?: string
+  // Without it the engine handles tickets only.
+  readonly project?: ProjectOptions
+  // Takes the workspace over from a state directory that is lost, as confirmed by a user.
+  readonly takeOver?: TakeOver
+}
+
+// Performs checks that need no judgement. It must not change the workspace.
+export interface Checker {
+  readonly id: string
+  readonly checks: readonly string[]
+  run(claim: Claim, workspace: string, signal: AbortSignal): Promise<CheckRecord>
+}
+export interface ProjectOptions {
+  readonly users: readonly string[]
+  // Who really does the work, for every executor and checker. Aliases of one model share a principal.
+  readonly principals: Readonly<Record<string, string>>
+  readonly checkers?: readonly Checker[]
+  // By version. A goal keeps the version it was created with; if that is missing, it gets no new work.
+  readonly policies: Readonly<Record<string, Policy>>
+  readonly policyVersion: string
+  // Go on by itself after the start, commands and answers. Otherwise only step, drain and wake do.
+  readonly auto?: boolean
+}
+type CreateCommand = Extract<Command, { readonly kind: 'create' }>
+// The engine adds the snapshot the goal starts from.
+export type NewGoal = Omit<CreateCommand, 'kind' | 'baseline'>
+// Writing of other tickets and goals that is not finished. It may change what this one starts from.
+export interface Neighbours { readonly unfinished: readonly string[] }
+
+export interface ResumeRequest {
+  readonly taskId: string
+  // The version the user saw.
+  readonly version: number
+  readonly ruling: Ruling
+}
+export type Target = { readonly runId: number } | { readonly assignmentId: string }
+export interface Reconciled {
+  readonly outcome: ReconcileResult['outcome'] | RunReason | 'unknown_run'
+}
+
+// What the ledger knows, and what only the engine can see.
+export type EngineWait = Omit<Brief['waiting'][number], 'reason'> & { readonly reason: WaitReason | 'workspace_changed' | 'unsupported' }
+export type GoalBrief = Omit<Brief, 'waiting'> & { readonly waiting: readonly EngineWait[] }
+export interface Origin {
+  // Exactly what this run delivered; probably left behind by this run; or unknown, for example changed by hand.
+  readonly kind: 'delivered' | 'left' | 'unknown'
+  readonly by?: string
+  // The ticket or goal of that run.
+  readonly of?: string
+  readonly text: string
+}
+export interface WorkspaceChange {
+  readonly snapshot: string
+  // Intents and tickets that need this snapshot.
+  readonly waiting: readonly string[]
+  readonly differences: readonly Issue[]
+  readonly origin: Origin
+  readonly ways: readonly string[]
+}
+export interface EngineBrief {
+  readonly goals: readonly GoalBrief[]
+  // Whatever may still be at work although nobody watches it. A user has to confirm its end.
+  readonly unconfirmed: readonly (OccupantDetails & { readonly differences: readonly Issue[] })[]
+  readonly changed: readonly WorkspaceChange[]
+  // The last error of the policy or of a round the engine ran by itself.
+  readonly failure?: string
 }
 
 export type Step =
@@ -44,6 +123,13 @@ export type Step =
   | { readonly status: 'accepted', readonly assignmentId: string } & Stored
   | { readonly status: 'escalated', readonly assignmentId: string, readonly reason: string } & Stored
   | { readonly status: 'revoked', readonly assignmentId: string }
+  // Runs of goals. A reported run may still have been rejected or have to wait, see applied.
+  | { readonly status: 'run_reported', readonly runId: number, readonly goalId: string, readonly applied: AppliedState }
+  | { readonly status: 'run_failed', readonly runId: number, readonly goalId: string, readonly reason: string }
+  // The executor could not confirm that its process has ended.
+  | { readonly status: 'run_lost', readonly runId: number, readonly goalId: string }
+  // The run lost its basis while it was going. Its result does not count.
+  | { readonly status: 'run_revoked', readonly runId: number, readonly goalId: string }
 
 const SNAPSHOT_ID = /^sha256:([0-9a-f]{64})$/
 const MAX_REASON = 200
@@ -51,39 +137,71 @@ const BROKEN: Verification = Object.freeze({
   ok: false, issues: Object.freeze([Object.freeze({ path: '', problem: 'manifest' as const })]),
 })
 
+const WAYS = [
+  '恢复原来的版本：用自己的版本管理恢复列出的文件，再唤醒引擎。已经转人工的任务，恢复文件后选择重试。',
+  '保留现在的内容：取消等待中的目标或任务，再新建一份，它会从现在的内容开始。原来的决定不会自动带过去。',
+]
+const UNFINISHED = '.tmp'
+const UNTIL_RESTORED = '工作区恢复为这份工作的输入版本'
+const UNTIL_SUPPORTED = '引擎支持这种工作，或有对应的执行器'
+
+interface Fields {
+  readonly database: Database
+  readonly store: Store
+  readonly ledger: Ledger | undefined
+  readonly state: string
+  readonly workspace: string
+  readonly allow: readonly string[]
+  readonly executors: ReadonlyMap<string, Executor>
+  readonly checkers: ReadonlyMap<string, Checker>
+  readonly users: ReadonlySet<string> | undefined
+  readonly auto: boolean
+  readonly owner: string
+  // Held as long as the runtime exists: an unreferenced lock would be collected and released.
+  readonly lock: EngineLock
+  readonly notes: Notes
+  readonly recovered: readonly Assignment[]
+}
+// Shared with the policy, which is called from inside the ledger.
+interface Notes { failure?: string }
+
 export class Runtime {
+  readonly #fields: Fields
   readonly #store: Store
+  readonly #ledger: Ledger | undefined
   readonly #state: string
   readonly #workspace: string
   readonly #allow: readonly string[]
   readonly #executors: ReadonlyMap<string, Executor>
   readonly #owner: string
-  readonly #lock: Lock
+  // By assignment ID, or run:<number> for goals.
   readonly #running = new Map<string, AbortController>()
   // Tail of the step queue: the next step starts only after this one has settled.
   #queue: Promise<unknown> = Promise.resolve()
+  #goalsFirst = false
+  // The round the engine runs by itself, and whether something has happened since it last looked.
+  #round: Promise<void> | undefined
+  #again = false
   #closed = false
   // Assignments found claimed by a previous engine process, now marked unknown.
   readonly recovered: readonly Assignment[]
 
-  private constructor(fields: {
-    store: Store, state: string, workspace: string, allow: readonly string[],
-    executors: ReadonlyMap<string, Executor>, owner: string, lock: Lock, recovered: readonly Assignment[],
-  }) {
+  private constructor(fields: Fields) {
+    this.#fields = fields
     this.#store = fields.store
+    this.#ledger = fields.ledger
     this.#state = fields.state
     this.#workspace = fields.workspace
     this.#allow = fields.allow
     this.#executors = fields.executors
     this.#owner = fields.owner
-    this.#lock = fields.lock
     this.recovered = fields.recovered
   }
 
-  // The only way to obtain a runtime. Takes the engine lock, opens the store and runs
-  // store.recoverAndEscalate() exactly once, before any claim. Tickets whose run was in
-  // flight when an earlier engine stopped go to needs_human instead of being run again,
-  // even if a previous start-up stopped between recovery and escalation.
+  // The only way to obtain a runtime. Takes the engine lock, opens the store and recovers exactly
+  // once, in one transaction and before any claim. Tickets whose run was in flight when an earlier
+  // engine stopped go to needs_human instead of being run again, even if a previous start-up
+  // stopped between recovery and escalation. Runs of goals wait until a user confirms their end.
   static async start(options: RuntimeOptions): Promise<Runtime> {
     const state = absolute(options.stateDir, 'State directory')
     const workspace = absolute(options.workspace, 'Workspace')
@@ -91,49 +209,111 @@ export class Runtime {
       throw new Error('State directory and workspace must not contain each other')
     }
     if (!options.allow.length) throw new Error('Empty authorization')
-    const executors = new Map<string, Executor>()
-    for (const executor of options.executors) {
-      if (executors.has(executor.id)) throw new Error('Duplicate executor ' + executor.id)
-      for (const other of executors.values()) {
-        if (sameInstance(executor, other)) {
-          throw new Error('Executor ' + executor.id + ' is an alias of ' + other.id)
-        }
-      }
-      executors.set(executor.id, executor)
-    }
+    const executors = register(options.executors, 'executor')
+    const checkers = register(options.project?.checkers ?? [], 'checker', executors)
     await mkdir(join(state, 'manifests'), { recursive: true })
-    await mkdir(join(state, 'baselines'), { recursive: true })
 
-    const lock = await Lock.acquire(join(state, 'engine.lock'))
-    let store: Store | undefined
+    const lock = EngineLock.acquire(state, workspace, options.takeOver)
+    let database: Database | undefined
     try {
-      store = new Store(join(state, 'bridge.db'))
-      const recovered = store.recoverAndEscalate()
-      return new Runtime({
-        store, state, workspace, allow: Object.freeze([...options.allow]), executors,
-        owner: options.owner ?? 'engine-' + process.pid, lock, recovered,
+      // Left by an engine that stopped while it wrote a manifest. Nobody else writes here now.
+      for (const name of await readdir(join(state, 'manifests'))) {
+        if (name.endsWith(UNFINISHED)) await rm(join(state, 'manifests', name))
+      }
+      database = openDatabase(join(state, 'bridge.db'))
+      const store = new Store(database)
+      const notes: Notes = {}
+      const ledger = options.project && openLedger(database, workspace, options.project, [...executors.keys()], checkers, notes)
+      const recovered = database.atomic(() => {
+        const assignments = store.recoverAndEscalate()
+        ledger?.recover()
+        ledger?.settle()
+        return assignments
       })
+      const runtime = new Runtime({
+        database, store, ledger, state, workspace, allow: Object.freeze([...options.allow]), executors, checkers,
+        users: options.project && new Set(options.project.users), auto: options.project?.auto === true,
+        owner: options.owner ?? 'engine-' + process.pid, lock, notes, recovered,
+      })
+      runtime.#changed()
+      return runtime
     } catch (error) {
-      store?.close()
-      await lock.release()
+      database?.close()
+      lock.abandon()
       throw error
     }
   }
 
   // Opens the ticket and records the workspace as it is now: the first author run
   // must start from exactly this state.
-  async submit(task: Task): Promise<Stored> {
+  async submit(task: Task): Promise<Stored & Neighbours> {
     this.#open()
     const ticket = openTicket(task)
     for (const id of [task.author, task.reviewer]) {
       if (!this.#executors.has(id)) throw new Error('Executor not registered: ' + id)
     }
-    const { manifest } = await createManifest({ root: this.#workspace, allow: this.#allow })
-    await this.#save(manifest)
+    const baseline = await this.#capture()
     this.#open()
-    const stored = this.#store.create(ticket)
-    await writeFile(this.#baselinePath(task.id), JSON.stringify({ task: task.id, snapshot: manifest.id }), { flag: 'wx' })
-    return stored
+    const unfinished = this.#store.unfinishedWrites()
+    const stored = this.#store.create(ticket, baseline)
+    this.#changed()
+    return { ...stored, unfinished }
+  }
+
+  // Creates a goal that starts from the workspace as it is now. Sent again, it gives the first result,
+  // whatever the workspace looks like by then.
+  async createGoal(userId: string, commandId: string, goal: NewGoal): Promise<CommandResult & Neighbours> {
+    const ledger = this.#project()
+    const captured = ledger.baseline(goal.goalId) ?? await this.#capture()
+    this.#open()
+    // Somebody may have created it while the files were read.
+    const known = ledger.baseline(goal.goalId)
+    const unfinished = this.#store.unfinishedWrites()
+    // Each criterion needs a branch for its checks.
+    if (known === undefined && goal.criteria.length > goal.limits.branches) return { r: 'rejected', reason: 'branch_limit', unfinished: [] }
+    const result = ledger.command(userId, commandId, { ...goal, kind: 'create', baseline: known ?? captured })
+    this.#after(result)
+    return { ...result, unfinished: result.r === 'accepted' ? unfinished : [] }
+  }
+
+  // Any other command of a user about a goal.
+  command(userId: string, commandId: string, command: Exclude<Command, CreateCommand>): CommandResult {
+    const ledger = this.#project()
+    if ((command as Command).kind === 'create') throw new Error('Use createGoal, which records where the goal starts')
+    const result = ledger.command(userId, commandId, command)
+    this.#after(result)
+    return result
+  }
+
+  // Lets a stopped ticket go on as the user decided.
+  resume(userId: string, commandId: string, { taskId, version, ruling }: ResumeRequest): ResumeResult | { readonly outcome: 'unknown_user' } {
+    this.#open()
+    if (!this.#knows(userId)) return { outcome: 'unknown_user' }
+    const result = this.#commit(() => this.#store.resume({ principal: 'user:' + userId, commandId, taskId, version, ruling }))
+    if (result.outcome === 'accepted') this.#changed()
+    return result
+  }
+
+  // A user confirms that a process nobody watches has ended. This frees the workspace and nothing else.
+  reconcile(userId: string, commandId: string, target: Target, basis: Basis): Reconciled {
+    this.#open()
+    if (!this.#knows(userId)) return { outcome: 'unknown_user' }
+    if (!completeBasis(basis)) return { outcome: 'basis_required' }
+    // Cancelled, but its executor has not returned to this engine.
+    if (this.#running.has('runId' in target ? 'run:' + target.runId : target.assignmentId)) return { outcome: 'still_running' }
+    const result = 'runId' in target ? this.#reconcileRun(userId, target.runId, basis) : { outcome: this.#commit(() =>
+      this.#store.reconcile({ principal: 'user:' + userId, commandId, assignmentId: target.assignmentId, basis })).outcome }
+    if (result.outcome === 'accepted') this.#changed()
+    return result
+  }
+
+  #reconcileRun(userId: string, runId: number, { process, ownership, effects }: Basis): Reconciled {
+    const ledger = this.#project()
+    if (!ledger.goals().some(goalId => ledger.runs(goalId).some(run => run.id === runId))) return { outcome: 'unknown_run' }
+    const result = ledger.reconcile(userId, runId, `进程：${process}\n改动归属：${ownership}\n外部操作：${effects}`)
+    if (result.r === 'rejected') return { outcome: result.reason }
+    this.#signal(result.outcome)
+    return { outcome: result.r }
   }
 
   read(taskId: string): Stored | undefined {
@@ -152,13 +332,14 @@ export class Runtime {
     this.#open()
     const stored = this.#store.read(taskId)
     if (!stored) throw new Error('Unknown task ' + taskId)
-    const { revoked, ...result } = this.#store.update(taskId, stored.version, cancelTicket(stored.ticket, reason))
+    const { revoked, ...result } = this.#commit(() => this.#store.update(taskId, stored.version, cancelTicket(stored.ticket, reason)))
     for (const id of revoked) this.#running.get(id)?.abort(new Error('Cancelled by user'))
+    this.#changed()
     return result
   }
 
-  // Claim and run the oldest queued assignment. Returns idle when none can be claimed.
-  // Concurrent calls queue up behind each other.
+  // Claim and run the oldest work that can start, of a ticket or of a goal in turn. Returns idle
+  // when there is none. Concurrent calls queue up behind each other.
   step(): Promise<Step> {
     this.#open()
     const next = this.#queue.then(() => this.#step())
@@ -167,16 +348,54 @@ export class Runtime {
   }
 
   async #step(): Promise<Step> {
+    for (const goals of [this.#goalsFirst, !this.#goalsFirst]) {
+      const step = goals ? await this.#goalStep() : await this.#ticketStep()
+      if (!step) continue
+      this.#goalsFirst = !goals
+      return step
+    }
+    return { status: 'idle' }
+  }
+
+  async #ticketStep(): Promise<Step | undefined> {
     this.#open()
     const assignment = this.#store.claim(this.#owner)
-    if (!assignment) return { status: 'idle' }
+    if (!assignment) return undefined
     const controller = new AbortController()
     this.#running.set(assignment.id, controller)
+    let returned = true
     try {
-      return await this.#run(assignment, controller.signal)
+      return await this.#run(assignment, controller.signal, () => { returned = false })
     } finally {
       this.#running.delete(assignment.id)
+      // An engine that is closing leaves it to the next start, which asks the user.
+      if (!this.#closed && returned) this.#store.ended(assignment.id)
     }
+  }
+
+  // Goes on until nothing can be done, unless a round is already under way: then that one looks again.
+  wake(): void {
+    this.#open()
+    this.#again = true
+    this.#round ??= this.#go()
+  }
+
+  async #go(): Promise<void> {
+    try {
+      while (this.#again) {
+        this.#again = false
+        while ((await this.step()).status !== 'idle') { /* each step has recorded what it did */ }
+      }
+    } catch (error) {
+      if (!this.#closed) this.#fields.notes.failure = redact(reasonFor(error))
+    } finally {
+      this.#round = undefined
+    }
+  }
+
+  // Resolves when the engine has nothing left to do by itself. Errors are in brief().failure.
+  async idle(): Promise<void> {
+    while (this.#round) await this.#round
   }
 
   // Run steps until no assignment can be claimed. Returns the steps taken.
@@ -199,6 +418,49 @@ export class Runtime {
     return this.#verify(stored.ticket.artifact.snapshot)
   }
 
+  // What goals wait for, which runs a user has to confirm, and where the workspace is not what work
+  // expects. Reads files, so that it shows the workspace as it is now.
+  async brief(goalId?: string): Promise<EngineBrief> {
+    this.#open()
+    const ledger = this.#ledger
+    const waiting = new Map<string, string[]>()
+    const expects = (snapshot: string, id: string) => { waiting.set(snapshot, [...waiting.get(snapshot) ?? [], id]) }
+    const goals: GoalBrief[] = []
+    for (const id of goalId === undefined ? ledger?.goals() ?? [] : [goalId]) {
+      const brief = ledger?.brief(id)
+      if (!brief) continue
+      const ready = ledger!.ready().filter(item => item.goalId === id)
+      const reasons = new Map<string, EngineWait>()
+      for (const item of ready) {
+        const reason = !this.#supports(item) ? 'unsupported' : (await this.#differences(item.inputSnapshot)).length > 0 ? 'workspace_changed' : undefined
+        if (reason === 'workspace_changed') expects(item.inputSnapshot, item.intentId)
+        if (reason) reasons.set(item.intentId, { intentId: item.intentId, reason, until: reason === 'unsupported' ? UNTIL_SUPPORTED : UNTIL_RESTORED })
+      }
+      goals.push({ ...brief, waiting: brief.waiting.map(item => reasons.get(item.intentId) ?? item) })
+    }
+    if (goalId === undefined) {
+      for (const { ticket } of this.#store.stopped()) {
+        if (stopOf(ticket).cause !== 'failed') continue
+        const snapshot = await this.#startOf(ticket).catch(() => undefined)
+        if (snapshot !== undefined && (await this.#differences(snapshot)).length > 0) expects(snapshot, ticket.task.id)
+      }
+    }
+    const changed: WorkspaceChange[] = []
+    const origin = waiting.size > 0 ? await this.#origin() : undefined
+    for (const [snapshot, ids] of waiting) {
+      changed.push({ snapshot, waiting: ids, differences: await this.#differences(snapshot), origin: origin!, ways: WAYS })
+    }
+    const unconfirmed = []
+    for (const item of this.#store.occupants()) {
+      if (this.#running.has(item.id)) continue
+      const snapshot = await this.#inputOf(item).catch(() => undefined)
+      unconfirmed.push({ ...item, differences: snapshot === undefined ? [] : await this.#differences(snapshot) })
+    }
+    this.#open()
+    const { failure } = this.#fields.notes
+    return { goals, unconfirmed, changed, ...(failure === undefined ? {} : { failure }) }
+  }
+
   // Path of the stored manifest for a snapshot ID.
   manifestPath(snapshot: string): string {
     const match = SNAPSHOT_ID.exec(snapshot)
@@ -206,18 +468,24 @@ export class Runtime {
     return join(this.#state, 'manifests', match[1] + '.json')
   }
 
-  // Stops running executors, closes the store and releases the engine lock.
+  // Stops running executors, closes the store and releases the engine lock. The workspace stays
+  // assigned to this state directory while a writer may be left whose end nobody has confirmed.
   async close() {
     if (this.#closed) return
     this.#closed = true
     for (const controller of this.#running.values()) controller.abort(new Error('Engine stopped'))
     // The workspace is not released before the executor has returned.
     await this.#queue
-    this.#store.close()
-    await this.#lock.release()
+    let settled = false
+    try {
+      settled = !this.#store.unended().some(item => item.access === 'write')
+      this.#fields.database.close()
+    } finally {
+      this.#fields.lock.release(settled)
+    }
   }
 
-  async #run(assignment: Assignment, signal: AbortSignal): Promise<Step> {
+  async #run(assignment: Assignment, signal: AbortSignal, onUnconfirmed: () => void): Promise<Step> {
     const stored = this.#store.read(assignment.taskId)
     const ticket = stored?.ticket
     if (!ticket || pending(ticket)?.assignmentId !== assignment.id) {
@@ -229,10 +497,7 @@ export class Runtime {
     const stage = ticket.state === 'reviewing' ? 'snapshot changed before review: ' : 'workspace changed before authoring: '
     let start: Manifest
     try {
-      const from = ticket.state === 'reviewing' ? ticket.artifact.snapshot
-        : ticket.state === 'authoring' && ticket.previous ? ticket.previous.snapshot
-        : await this.#baseline(ticket.task.id)
-      start = await this.#load(from)
+      start = await this.#load(await this.#startOf(ticket))
     } catch {
       return this.#stop(assignment, stage + 'manifest unavailable')
     }
@@ -244,6 +509,7 @@ export class Runtime {
       report = await dispatch({ ticket, executor: guard(executor), workspace: this.#workspace, signal })
       report = await this.#bind(ticket, report, start)
     } catch (error) {
+      if (error instanceof Unconfirmed) onUnconfirmed()
       return this.#stop(assignment, reasonFor(error))
     }
 
@@ -256,12 +522,16 @@ export class Runtime {
     }
 
     this.#open()
+    let received
     try {
-      const { outcome: _outcome, ...result } = this.#store.report(report)
-      return { status: 'accepted', assignmentId: assignment.id, ...result }
+      // The refusal of a conflicting report is recorded, so it must not leave the transaction as an error.
+      received = this.#commit(() => this.#store.receive(report))
     } catch (error) {
       return this.#stop(assignment, 'report rejected: ' + reasonFor(error))
     }
+    if (received.outcome === 'conflict') return this.#stop(assignment, 'report rejected: Conflicting report for ' + assignment.id)
+    const { ticket: next, version } = received
+    return { status: 'accepted', assignmentId: assignment.id, ticket: next, version }
   }
 
   // The author's claimed snapshot is never trusted: the engine snapshots the workspace
@@ -288,7 +558,6 @@ export class Runtime {
   // Content that was submitted before cannot come back in a later round. A manifest ID
   // also covers its baseline, so equal files get a new ID and must be compared directly.
   async #refuseRepeat(ticket: Ticket, manifest: Manifest) {
-    const files = JSON.stringify(manifest.files)
     for (const { assignmentId, result } of ticket.history) {
       if (result.kind !== 'submitted') continue
       let earlier: Manifest
@@ -297,7 +566,7 @@ export class Runtime {
       } catch {
         throw new Error('earlier manifest unavailable: ' + assignmentId)
       }
-      if (JSON.stringify(earlier.files) === files) throw new Error('submitted content repeats ' + assignmentId)
+      if (sameFiles(earlier, manifest)) throw new Error('submitted content repeats ' + assignmentId)
     }
   }
 
@@ -310,9 +579,204 @@ export class Runtime {
       return { status: 'revoked', assignmentId: assignment.id }
     }
     const short = redact(reason)
-    const stored = escalateIfCurrent(this.#store, assignment.taskId, assignment.id, short)
+    const stored = this.#commit(() => escalateIfCurrent(this.#store, assignment.taskId, assignment.id, short))
     if (!stored) throw new Error('Task disappeared: ' + assignment.taskId)
     return { status: 'escalated', assignmentId: assignment.id, reason: short, ...stored }
+  }
+
+  // ---------- Goals ----------
+
+  async #goalStep(): Promise<Step | undefined> {
+    this.#open()
+    const ledger = this.#ledger
+    if (!ledger) return undefined
+    ledger.settle().forEach(outcome => this.#signal(outcome))
+    for (const item of ledger.ready()) {
+      if (!this.#supports(item) || (await this.#differences(item.inputSnapshot)).length > 0) continue
+      this.#open()
+      // Judged again as a whole: the user may have changed something while the files were read.
+      const claim = ledger.claim(this.#owner, item.executor, item.intentId)
+      if (claim) return await this.#runClaim(ledger, claim)
+    }
+    return undefined
+  }
+
+  // Writing a candidate, reviewing it independently, and checks. All of them use the workspace itself.
+  #supports({ purpose, access, executor }: Ready): boolean {
+    if (purpose === 'work') return access === 'write' && this.#executors.has(executor)
+    return access === 'read' && (purpose === 'review' ? this.#executors : this.#fields.checkers).has(executor)
+  }
+
+  async #runClaim(ledger: Ledger, claim: Claim): Promise<Step> {
+    const { runId, goalId } = claim
+    const name = 'run:' + runId
+    const controller = new AbortController()
+    this.#running.set(name, controller)
+    try {
+      let result: RunResult
+      try {
+        const report = await this.#execute(ledger, claim, controller.signal)
+        // An engine stopped mid-run leaves the claim for recovery on the next start.
+        this.#open()
+        result = ledger.report(runId, report)
+      } catch (error) {
+        this.#open()
+        if (error instanceof Unconfirmed) {
+          ledger.lost(runId)
+          return { status: 'run_lost', runId, goalId }
+        }
+        const { reason, stop } = failureOf(error)
+        result = ledger.fail(runId, reason, undefined, stop)
+      }
+      if (result.r === 'rejected') throw new Error('Run could not be ended: ' + result.reason)
+      this.#signal(result.outcome)
+      const { status, applied, reason } = result.outcome.run!
+      if (status === 'void') return { status: 'run_revoked', runId, goalId }
+      if (status === 'failed') return { status: 'run_failed', runId, goalId, reason: reason ?? '' }
+      return { status: 'run_reported', runId, goalId, applied: applied! }
+    } finally {
+      this.#running.delete(name)
+    }
+  }
+
+  // Runs the work and returns what may be reported. Throws whenever there is nothing usable.
+  async #execute(ledger: Ledger, claim: Claim, signal: AbortSignal): Promise<RunReport> {
+    const start = await this.#load(claim.inputSnapshot)
+    if (claim.purpose === 'check' || claim.purpose === 'acceptance') {
+      const checker = this.#fields.checkers.get(claim.executor)!
+      const record = await guarded(() => checker.run(claim, this.#workspace, signal))
+      signal.throwIfAborted()
+      if (typeof record !== 'object' || record === null) throw new Error('Invalid result')
+      if ((await this.#differences(claim.inputSnapshot)).length > 0) throw new Error('snapshot changed during the check')
+      return { record }
+    }
+
+    const work = this.#workFor(ledger, claim)
+    const result = await perform(guard(this.#executors.get(claim.executor)!), work, signal)
+    if (result.kind === 'blocked') {
+      const { reason, cause = 'error', asks } = result
+      throw new Blocked(reason, { cause, ...(asks === undefined ? {} : { asks }) })
+    }
+    if (result.kind === 'reviewed') {
+      if (result.snapshot !== claim.inputSnapshot) throw new Error('review of another snapshot')
+      if ((await this.#differences(claim.inputSnapshot)).length > 0) throw new Error('snapshot changed during review')
+      requireEvidence(result.evidence, start)
+      return { verdict: result.verdict, text: result.evidence.join('\n') }
+    }
+
+    // As for tickets, the author's own claims about the snapshot are not used.
+    if (result.artifact.kind !== 'code') throw new Error('goals take code only')
+    const { manifest } = await createManifest({ root: this.#workspace, allow: this.#allow, baseline: start })
+    if (unchanged(start, manifest)) throw new Error('submitted without changes')
+    for (const run of ledger.runs(claim.goalId)) {
+      const earlier = run.report?.snapshot
+      if (earlier && sameFiles(await this.#load(earlier.id), manifest)) throw new Error('submitted content repeats run ' + run.id)
+    }
+    requireEvidence(result.artifact.evidence, manifest)
+    await this.#save(manifest)
+    return { snapshot: { id: manifest.id, base: start.id }, text: result.artifact.evidence.join('\n') }
+  }
+
+  #workFor(ledger: Ledger, claim: Claim): Work {
+    const { statement, state } = ledger.goal(claim.goalId)!
+    const criteria = state.questions.filter(item => item.lifecycle === 'active' && item.origin.from === 'criterion')
+      .map(item => ledger.question(claim.goalId, item.ref.questionId)!.text)
+    const decisions = ledger.choices(claim.goalId)
+    const common = {
+      assignmentId: 'run:' + claim.runId, goal: statement, criteria, workspace: this.#workspace, ...(decisions.length > 0 ? { decisions } : {}),
+    }
+    // Only the frozen snapshot reaches the reviewer, nothing the author said about it.
+    if (claim.purpose === 'review') return { ...common, role: 'reviewer', artifact: { kind: 'code', snapshot: claim.inputSnapshot, evidence: [] } }
+    const reports = ledger.runs(claim.goalId).filter(run => claim.reports.includes(run.id))
+    const { snapshotId } = state.candidate
+    return {
+      ...common, role: 'author', feedback: reports.flatMap(feedbackFrom),
+      ...(snapshotId === null ? {} : { previous: { kind: 'code', snapshot: snapshotId, evidence: [] } }),
+    }
+  }
+
+  #project(): Ledger {
+    this.#open()
+    if (!this.#ledger) throw new Error('This engine was started without a project')
+    return this.#ledger
+  }
+
+  // Without a project there is no list of users, and whoever calls is trusted to say who it is.
+  #knows(userId: string): boolean {
+    return userId.trim() !== '' && (this.#fields.users?.has(userId) ?? true)
+  }
+
+  // ---------- After a change ----------
+
+  // Changes a ticket and settles the goal work tied to it in one transaction. Signals follow the commit.
+  #commit<T>(body: () => T): T {
+    const { result, outcomes } = this.#fields.database.atomic(() => ({ result: body(), outcomes: this.#ledger?.settle() ?? [] }))
+    outcomes.forEach(outcome => this.#signal(outcome))
+    return result
+  }
+
+  #after(result: CommandResult): void {
+    if (result.r !== 'accepted') return
+    this.#signal(result.outcome)
+    this.#changed()
+  }
+
+  // Being told to stop is not the end of a run: it keeps the workspace until its executor returns.
+  #signal({ terminate }: Outcome): void {
+    for (const runId of terminate) this.#running.get('run:' + runId)?.abort(new Error('No longer needed'))
+  }
+
+  #changed(): void {
+    if (this.#fields.auto) this.wake()
+  }
+
+  // ---------- The workspace ----------
+
+  async #capture(): Promise<string> {
+    const { manifest } = await createManifest({ root: this.#workspace, allow: this.#allow })
+    await this.#save(manifest)
+    return manifest.id
+  }
+
+  async #differences(snapshot: string): Promise<readonly Issue[]> {
+    return (await this.#verify(snapshot)).issues
+  }
+
+  // The snapshot the next run of this ticket starts from.
+  async #startOf(ticket: Ticket): Promise<string> {
+    if (ticket.state === 'reviewing') return ticket.artifact.snapshot
+    const last = ticket.history.findLast(({ result }) => result.kind === 'submitted')?.result
+    return last?.kind === 'submitted' ? last.artifact.snapshot : await this.#baseline(ticket.task.id)
+  }
+
+  async #inputOf({ id, of }: OccupantDetails): Promise<string | undefined> {
+    const stored = this.#store.read(of)
+    if (!id.startsWith('run:')) return stored && await this.#startOf(stored.ticket)
+    return this.#ledger?.runs(of).find(run => 'run:' + run.id === id)?.inputSnapshot
+  }
+
+  // Who the present content comes from, as far as the records tell.
+  async #origin(): Promise<Origin> {
+    const { manifest } = await createManifest({ root: this.#workspace, allow: this.#allow })
+    const writes = this.#writes()
+    for (const { id, of, snapshot } of writes.toReversed()) {
+      const delivered = snapshot === undefined ? undefined : await this.#load(snapshot).catch(() => undefined)
+      if (delivered && sameFiles(delivered, manifest)) return { kind: 'delivered', by: id, of, text: `由 ${id}（${of}）交付` }
+    }
+    const last = writes.at(-1)
+    if (last && last.snapshot === undefined) return { kind: 'left', by: last.id, of: last.of, text: `可能由 ${last.id}（${last.of}）留下，无法确认` }
+    return { kind: 'unknown', text: '来源不明，可能是手工改动' }
+  }
+
+  // Everything that ever wrote, oldest first, with what it delivered.
+  #writes(): { readonly id: string, readonly of: string, readonly at: number, readonly snapshot: string | undefined }[] {
+    const tickets = this.#store.writes().map(({ id, taskId, claimedAt }) => {
+      const result = this.#store.read(taskId)?.ticket.history.find(item => item.assignmentId === id)?.result
+      return { id, of: taskId, at: claimedAt!, snapshot: result?.kind === 'submitted' ? result.artifact.snapshot : undefined }
+    })
+    const runs = (this.#ledger?.goals() ?? []).flatMap(goalId => this.#ledger!.runs(goalId)).filter(run => run.access === 'write')
+      .map((run: Run) => ({ id: 'run:' + run.id, of: run.goalId, at: run.claimedAt, snapshot: run.report?.snapshot?.id }))
+    return [...tickets, ...runs].sort((a, b) => a.at - b.at)
   }
 
   async #verify(snapshot: string): Promise<Verification> {
@@ -336,6 +800,9 @@ export class Runtime {
   }
 
   async #baseline(taskId: string): Promise<string> {
+    const own = this.#store.baseline(taskId)
+    if (own !== undefined) return own
+    // Older programs kept it in a file.
     const body = JSON.parse(await readFile(this.#baselinePath(taskId), 'utf8')) as { task?: unknown, snapshot?: unknown }
     if (body.task !== taskId || typeof body.snapshot !== 'string') throw new Error('Invalid baseline record')
     return body.snapshot
@@ -343,21 +810,25 @@ export class Runtime {
 
   async #load(snapshot: string): Promise<Manifest> {
     const manifest = JSON.parse(await readFile(this.manifestPath(snapshot), 'utf8')) as Manifest
-    // verifyManifest and createManifest reseal the body; the stored ID must also be the one asked for.
-    if (manifest.id !== snapshot) throw new Error('Manifest does not match snapshot')
+    // The ID is computed again from the content, so an altered body does not pass for the original.
+    if (manifest.id !== snapshot || sealManifest(manifest).id !== snapshot) throw new Error('Manifest does not match snapshot')
     return manifest
   }
 
   async #save(manifest: Manifest) {
     const body = JSON.stringify(manifest)
+    const path = this.manifestPath(manifest.id)
+    // Written in full before it gets its name, so that no crash leaves half a manifest under it.
+    const draft = path + '.' + randomUUID() + UNFINISHED
     try {
-      await writeFile(this.manifestPath(manifest.id), body, { flag: 'wx' })
+      await writeFile(draft, body, { flag: 'wx', flush: true })
+      await link(draft, path)
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
       // Same ID means same content; a different body on disk was altered.
-      if (await readFile(this.manifestPath(manifest.id), 'utf8') !== body) {
-        throw new Error('Stored manifest differs from its ID')
-      }
+      if (await readFile(path, 'utf8') !== body) throw new Error('Stored manifest differs from its ID')
+    } finally {
+      await rm(draft, { force: true })
     }
   }
 
@@ -374,6 +845,82 @@ function escalateIfCurrent(store: Store, taskId: string, assignmentId: string, r
   return result
 }
 
+// Neither instances nor numbers may stand for two executors.
+function register<T extends { readonly id: string, run(...args: never[]): unknown }>(
+  items: readonly T[], label: string, others: ReadonlyMap<string, { readonly id: string, run(...args: never[]): unknown }> = new Map(),
+): Map<string, T> {
+  const known = new Map<string, T>()
+  for (const item of items) {
+    if (known.has(item.id) || others.has(item.id)) throw new Error(`Duplicate ${label} ${item.id}`)
+    for (const other of [...known.values(), ...others.values()]) {
+      if (sameInstance(item, other)) throw new Error(`${label[0]!.toUpperCase() + label.slice(1)} ${item.id} is an alias of ${other.id}`)
+    }
+    known.set(item.id, item)
+  }
+  return known
+}
+
+function openLedger(database: Database, workspace: string, project: ProjectOptions, executors: readonly string[],
+  checkers: ReadonlyMap<string, Checker>, notes: Notes): Ledger {
+  const { users, principals, policies, policyVersion } = project
+  const policyOf = (version: string) => (Object.hasOwn(policies, version) ? policies[version] : undefined)
+  if (!policyOf(policyVersion)) throw new Error('No policy for version ' + policyVersion)
+  const principalOf = (id: string) => {
+    if (!Object.hasOwn(principals, id)) throw new Error('No principal for ' + id)
+    return principals[id]!
+  }
+  return new Ledger(database, {
+    workspace, policyVersion,
+    registry: {
+      users, executors: [
+        ...executors.map(id => ({ id, principal: principalOf(id) })),
+        ...[...checkers.values()].map(({ id, checks }) => ({ id, principal: principalOf(id), checks })),
+      ],
+    },
+    next: view => {
+      try {
+        const proposals: unknown = policyOf(view.policyVersion)?.next(view) ?? []
+        if (!Array.isArray(proposals)) throw new Error('next must return an array')
+        return proposals as ReturnType<Policy['next']>
+      } catch (error) {
+        // A user can send a command again. What has already happened has to be recorded all the same.
+        if (!RECORDS.has(view.trigger.kind)) throw error
+        notes.failure = redact('policy failed: ' + reasonFor(error))
+        return []
+      }
+    },
+    ask: ended => policyOf(ended.policyVersion)?.ask(ended) ?? [],
+  })
+}
+
+const RECORDS: ReadonlySet<View['trigger']['kind']> = new Set(['report', 'fail', 'reconcile', 'settle'])
+
+// An executor that stopped on its own.
+class Blocked extends Error {
+  readonly stop: Stop
+
+  constructor(reason: string, stop: Stop) {
+    super('blocked: ' + reason)
+    this.name = 'Blocked'
+    this.stop = stop
+  }
+}
+
+function failureOf(error: unknown): { readonly reason: string, readonly stop: Stop } {
+  if (error instanceof Blocked) return { reason: redact(error.message), stop: error.stop }
+  // Messages of the file system contain absolute paths.
+  const code = (error as NodeJS.ErrnoException | undefined)?.code
+  return { reason: redact(code === undefined ? reasonFor(error) : 'engine error ' + code), stop: { cause: error instanceof ExecutorFailure ? 'error' : 'invalid' } }
+}
+
+// What an earlier review or check found, for the author.
+function feedbackFrom({ report }: Run): string[] {
+  if (report?.record) {
+    return report.record.observations.filter(item => item.result === 'fail').map(item => `检查 ${item.check} 未通过，记录：${item.material}`)
+  }
+  return (report?.text ?? '').split('\n').filter(line => line.trim() !== '')
+}
+
 // Executor errors may carry paths, prompts or secrets: only their class name is kept.
 class ExecutorFailure extends Error {
   constructor(cause: unknown) {
@@ -386,14 +933,18 @@ function guard(executor: Executor): Executor {
   return Object.freeze({
     id: executor.id,
     capabilities: Object.freeze({ ...executor.capabilities }),
-    async run(work, signal) {
-      try {
-        return await executor.run(work, signal)
-      } catch (error) {
-        throw new ExecutorFailure(error)
-      }
-    },
+    run: (work, signal) => guarded(() => executor.run(work, signal)),
   } satisfies Executor)
+}
+
+async function guarded<T>(run: () => Promise<T>): Promise<T> {
+  try {
+    return await run()
+  } catch (error) {
+    // Says nothing except that the process may still be there.
+    if (error instanceof Unconfirmed) throw new Unconfirmed()
+    throw new ExecutorFailure(error)
+  }
 }
 
 function reasonFor(error: unknown): string {
@@ -411,9 +962,15 @@ function describe(verification: Verification) {
   return verification.issues.slice(0, 3).map(issue => issue.problem + (issue.path ? ' ' + issue.path : '')).join(', ')
 }
 
+// As for tickets: whoever submits or judges names at least one file of the snapshot and nothing else.
+function requireEvidence(evidence: readonly string[], manifest: Manifest): void {
+  if (evidence.length === 0 || evidence.some(item => !item.trim())) throw new Error('Evidence required')
+  if (unreferenced(evidence, manifest) !== undefined) throw new Error('evidence not in snapshot')
+}
+
 // Two registrations of one executor would let it review its own work. Catches the same
 // object, objects derived from one another and copies that share an own run function.
-function sameInstance(a: Executor, b: Executor) {
+function sameInstance(a: { readonly run: unknown }, b: { readonly run: unknown }) {
   if (a === b || Object.prototype.isPrototypeOf.call(a, b) || Object.prototype.isPrototypeOf.call(b, a)) return true
   return Object.hasOwn(a, 'run') && Object.hasOwn(b, 'run') && a.run === b.run
 }
@@ -427,9 +984,13 @@ function unreferenced(evidence: readonly string[], manifest: Manifest): string |
   })
 }
 
+// A manifest ID also covers the baseline, so equal content is compared directly.
+function sameFiles(a: Manifest, b: Manifest) {
+  return JSON.stringify(a.files) === JSON.stringify(b.files)
+}
+
 function unchanged(previous: Manifest, next: Manifest) {
-  return next.deleted.length === 0 &&
-    JSON.stringify(previous.files) === JSON.stringify(next.files) &&
+  return next.deleted.length === 0 && sameFiles(previous, next) &&
     JSON.stringify(previous.paths) === JSON.stringify(next.paths)
 }
 
@@ -441,62 +1002,4 @@ function absolute(path: string, label: string) {
 function inside(parent: string, child: string) {
   const path = relative(parent, child)
   return path === '' || (!path.startsWith('..' + sep) && path !== '..' && !isAbsolute(path))
-}
-
-// One engine per state directory: store.recover() would mark another engine's running
-// assignments unknown. A lock left by a process that no longer exists is taken over.
-class Lock {
-  readonly #path: string
-  readonly #token: string
-
-  private constructor(path: string, token: string) {
-    this.#path = path
-    this.#token = token
-  }
-
-  static async acquire(path: string): Promise<Lock> {
-    const token = randomUUID()
-    const body = JSON.stringify({ pid: process.pid, token })
-    for (let attempt = 0; attempt < 2; attempt++) {
-      try {
-        await writeFile(path, body, { flag: 'wx' })
-        return new Lock(path, token)
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
-      }
-      const pid = await holder(path)
-      // An unreadable lock may be one being written right now: leave it to a human.
-      if (pid === undefined) throw new Error('Unreadable engine lock: ' + path)
-      if (alive(pid)) throw new Error('Another engine is running on this state directory')
-      await rm(path, { force: true })
-    }
-    throw new Error('Could not take the engine lock')
-  }
-
-  async release() {
-    try {
-      const current = JSON.parse(await readFile(this.#path, 'utf8')) as { token?: unknown }
-      if (current.token === this.#token) await rm(this.#path, { force: true })
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
-    }
-  }
-}
-
-async function holder(path: string): Promise<number | undefined> {
-  try {
-    const pid = (JSON.parse(await readFile(path, 'utf8')) as { pid?: unknown }).pid
-    return typeof pid === 'number' && Number.isSafeInteger(pid) && pid > 0 ? pid : undefined
-  } catch {
-    return undefined
-  }
-}
-
-function alive(pid: number) {
-  try {
-    process.kill(pid, 0)
-    return true
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code === 'EPERM'
-  }
 }

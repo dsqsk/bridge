@@ -6,6 +6,7 @@ import {
   type Authority, type CollaborationMode, type Criterion, type EngineEvent, type Gap, type GoalState, type Question, type QuestionRef,
   type QuestionSpec, type Rejection, type Rule, type Status, type TrustedInput, type Verified, type WorkIntent,
 } from './core/goal.ts'
+import { parseCause, type Asked, type Cause } from './core/review.ts'
 import { canonical, type Database } from './store.ts'
 
 // The project ledger: the only writer of the goal tables and the only place that produces
@@ -101,6 +102,11 @@ export interface Proposal {
   readonly reentry?: boolean
   // The failed, rejected or retracted run that this same work repeats.
   readonly retryOf?: number
+  // The answer that allows the retry.
+  readonly permit?: QuestionRef
+  // Rests on every choice the user has made. If one is made before the work begins that `requires` does
+  // not name, the work becomes stale, so that it can be proposed again with it.
+  readonly decided?: boolean
   readonly ticketId?: string
 }
 export interface View {
@@ -114,6 +120,8 @@ export interface View {
   readonly intents: readonly Intent[]
   readonly runs: readonly Run[]
   readonly branches: readonly Branch[]
+  // The snapshot the goal started from.
+  readonly baseline: string
 }
 
 // ---------- Runs ----------
@@ -166,6 +174,29 @@ export interface Recital {
   // A new verdict for each observation whose check is still required.
   readonly results: readonly { readonly ordinal: number, readonly result: 'pass' | 'fail' }[]
 }
+// Why a run ended without a result. Its text comes from the executor: it asks, and never grants anything.
+export interface Stop {
+  readonly cause: Cause
+  // Only with the cause `tradeoff`.
+  readonly asks?: readonly Asked[]
+}
+// A run whose result is final and needs the user.
+export interface Ended {
+  readonly run: Run
+  readonly intent: Intent
+  readonly verdict?: 'dispute'
+  // The policy version of the goal.
+  readonly policyVersion: string
+}
+export interface Ask {
+  readonly text: string
+  // Option id and wording. One of them has to be `stop`, and work has to be able to follow every other:
+  // `revise` or `review_again` after a dispute, otherwise `retry` or a choice of the executor, `x:<id>`.
+  readonly options: Readonly<Record<string, string>>
+}
+// Asked when the policy has no usable question. Each leaves a way on that the ledger accepts for that kind of end.
+export const DISPUTED: Ask = { text: '审阅者有异议，怎样处理？', options: { revise: '按意见修改', review_again: '再审一次', stop: '停止' } }
+export const FAILED: Ask = { text: '这次运行没有得到可用的结果，要再试一次吗？', options: { retry: '再试一次', stop: '停止' } }
 export type AppliedState = 'none' | 'applied' | 'pending' | 'discarded' | 'rejected'
 export interface Run {
   readonly id: number
@@ -187,12 +218,13 @@ export interface Run {
   readonly report?: Omit<RunReport, 'model' | 'usage'>
   readonly usage?: unknown
   readonly reason?: string
+  readonly stop?: Stop
   // Its observations were withdrawn by the adapter.
   readonly retracted: boolean
 }
-export type WaitReason = 'ready' | 'legacy_mode' | 'stale' | 'ticket_paused' | 'blocked' | 'executor_unregistered' | 'identity_changed'
-  | 'executor_busy' | 'unresolved_run' | 'workspace_busy' | 'pending_result' | 'not_independent' | 'lineage_unknown' | 'limit_reached'
-  | 'reserved'
+export type WaitReason = 'ready' | 'paused' | 'stopped' | 'stale' | 'ticket_paused' | 'blocked' | 'executor_unregistered'
+  | 'identity_changed' | 'executor_busy' | 'unresolved_run' | 'workspace_busy' | 'pending_result' | 'not_independent'
+  | 'lineage_unknown' | 'limit_reached' | 'reserved'
 export interface Waiting {
   readonly intentId: string
   readonly reason: WaitReason
@@ -200,6 +232,28 @@ export interface Waiting {
   readonly until: string
   readonly questions?: readonly QuestionRef[]
   readonly runs?: readonly number[]
+  // Assignments of tickets that hold the workspace.
+  readonly assignments?: readonly string[]
+}
+// Questions of the engine that hold a goal: not answered, or answered with stop.
+export interface Hold {
+  readonly reason: 'paused' | 'stopped'
+  readonly questions: readonly ShownText[]
+}
+// Open work that can start now.
+export interface Ready {
+  readonly goalId: string
+  readonly intentId: string
+  readonly executor: string
+  readonly purpose: Purpose
+  readonly access: Access
+  readonly inputSnapshot: string
+}
+// What the user has chosen, in words, for whoever works on the goal.
+export interface Choice {
+  readonly id: string
+  readonly question: string
+  readonly choice: string
 }
 export interface Brief {
   readonly goalId: string
@@ -218,6 +272,8 @@ export interface Brief {
   readonly pending: readonly number[]
   readonly unresolved: readonly number[]
   readonly waiting: readonly Waiting[]
+  // Why the whole goal stands still, also when no work is waiting.
+  readonly hold?: Hold
 }
 
 // ---------- Results and records ----------
@@ -225,12 +281,13 @@ export interface Brief {
 export type ProposalReason = 'invalid_proposal' | 'executor_unregistered' | 'not_an_adapter' | 'check_not_registered'
   | 'check_not_required' | 'checks_incomplete' | 'not_an_acceptance_question' | 'candidate_required' | 'snapshot_mismatch'
   | 'stale_version' | 'ticket_unknown' | 'ticket_cancelled' | 'covered' | 'duplicate_work' | 'report_unknown'
-  | 'retry_required' | 'retry_unknown' | 'retry_not_allowed' | 'retry_mismatch' | 'already_retried' | BranchReason
+  | 'permit_required' | 'paused' | 'stopped' | 'retry_required' | 'retry_unknown' | 'retry_not_allowed' | 'retry_mismatch'
+  | 'already_retried' | BranchReason
 export type BranchReason = 'branch_exists' | 'branch_unknown' | 'branch_mismatch' | 'branch_unbound' | 'branch_limit' | 'already_bound'
   | 'parent_unbound' | 'snapshot_unknown'
 export type CommandReason = Rejection | BranchReason | 'unknown_user' | 'invalid_command' | 'unknown_goal' | 'goal_exists'
   | 'goal_cancelled' | 'text_required' | 'text_is_fixed' | 'invalid_limits' | 'invalid_authority' | 'permission_omitted' | 'limit_reached'
-  | 'not_pending' | 'no_longer_pending'
+  | 'not_pending' | 'no_longer_pending' | 'engine_question' | 'required_criterion_missing'
 export type RunReason = Rejection | 'unknown_user' | 'basis_required' | 'goal_cancelled' | 'needs_reconcile' | 'still_running'
   | 'nothing_to_retract' | 'nothing_to_recite' | 'run_not_applied' | 'retracted' | 'collect_again' | 'incomplete'
 
@@ -271,19 +328,6 @@ export type CommandResult =
       readonly current?: Current,
       // With already_closed: the decision that closed the question.
       readonly decisionId?: string }
-
-export type DispatchMode = 'legacy' | 'ledger'
-export interface DispatchSwitch {
-  readonly mode: DispatchMode
-  // Why the user knows that the other side has stopped.
-  readonly basis: string
-  // Exactly the assignments listed by legacyUnconfirmed().
-  readonly confirmed: readonly string[]
-}
-export type DispatchResult =
-  | { readonly r: 'accepted' | 'duplicate', readonly mode: DispatchMode }
-  | { readonly r: 'rejected', readonly pending: readonly string[], readonly reason: 'unknown_user' | 'conflicting_duplicate'
-      | 'already_in_mode' | 'basis_required' | 'legacy_unresolved' | 'confirmation_mismatch' | 'runs_unresolved' }
 
 export interface Goal {
   readonly id: string
@@ -334,6 +378,9 @@ export interface Context {
   readonly materials: readonly string[]
   readonly reports: readonly number[]
   readonly reentry: boolean
+  // Not part of the identity: the same retry under a new answer is still the same work.
+  readonly permit?: QuestionRef
+  readonly decided?: boolean
 }
 export interface Definition {
   readonly checks?: readonly string[]
@@ -360,6 +407,9 @@ export interface LedgerOptions {
   readonly policyVersion: string
   // Synchronous and pure. It only proposes; the ledger decides what is registered.
   readonly next: (view: View) => readonly Proposal[]
+  // Questions about a run that needs the user. Synchronous and pure. Without it nothing is asked; if it
+  // throws or returns nothing usable, the ledger asks a question of its own.
+  readonly ask?: (ended: Ended) => readonly Ask[]
   readonly now?: () => number
 }
 
@@ -370,7 +420,7 @@ type Fed = { readonly as: 'input', readonly value: TrustedInput } | { readonly a
 // What an event can be about, besides a user command.
 type RunTrigger =
   | { readonly kind: 'report', readonly runId: number, readonly report: RunReport }
-  | { readonly kind: 'fail', readonly runId: number, readonly reason: string, readonly usage?: unknown }
+  | { readonly kind: 'fail', readonly runId: number, readonly reason: string, readonly usage?: unknown, readonly stop?: Stop }
   | { readonly kind: 'reconcile', readonly runId: number, readonly basis: string, readonly found?: RunReport }
   | { readonly kind: 'retract', readonly runId: number, readonly reason: string }
   | { readonly kind: 'recite', readonly runId: number, readonly recital: Recital }
@@ -400,7 +450,7 @@ type Observed = CheckRecord['observations'][number]
 // Whether an intent and its result can be used now.
 type Verdict =
   | { readonly v: 'ok' }
-  | { readonly v: 'wait', readonly reason: 'ticket_paused' | 'blocked', readonly questions: readonly QuestionRef[] }
+  | { readonly v: 'wait', readonly reason: 'ticket_paused' | 'blocked' | 'paused' | 'stopped', readonly questions: readonly QuestionRef[] }
   | { readonly v: 'void', readonly reason: string }
 
 // A run whose process may still be alive, anywhere in the project.
@@ -411,11 +461,11 @@ interface Active {
 }
 // What decides whether work of one goal can be claimed.
 interface Queue {
-  readonly mode: DispatchMode
   readonly goal: Goal
   readonly intents: readonly Intent[]
   readonly runs: readonly Run[]
   readonly active: readonly Active[]
+  readonly assignments: readonly { readonly id: string, readonly write: boolean, readonly watched: boolean }[]
 }
 
 // Everything one event changes, computed before the first write.
@@ -470,7 +520,8 @@ const RECENT = 20
 
 // What ends each wait, as shown to the user.
 const UNTIL: Readonly<Record<WaitReason, string>> = {
-  ready: '没有等待，可以领取', legacy_mode: '切换到新账本派工', stale: '不会恢复，下次结算时作废', ticket_paused: '关联的旧任务恢复',
+  ready: '没有等待，可以领取', paused: '回答列出的问题', stopped: '重新打开列出的问题并另选答案', stale: '不会恢复，下次结算时作废',
+  ticket_paused: '关联的旧任务恢复',
   blocked: '列出的问题得到解决', executor_unregistered: '在登记表里登记执行器', identity_changed: '修正登记表里执行器对应的主体',
   executor_busy: '列出的运行结束', unresolved_run: '核对列出的运行', workspace_busy: '列出的运行结束',
   pending_result: '阻塞解除后自动补送，或由用户放弃', not_independent: '换一位没有参与过的审阅者', lineage_unknown: '换一份来源清楚的候选',
@@ -513,6 +564,16 @@ export class Ledger {
   question(goalId: string, questionId: string): ShownText | undefined {
     const goal = this.goal(goalId)
     return goal && this.#shown(goal, questionId)
+  }
+
+  goals(): string[] {
+    return this.#all('SELECT id FROM goals ORDER BY rowid').map(row => str(row['id']))
+  }
+
+  // The snapshot the goal started from.
+  baseline(goalId: string): string | undefined {
+    const row = this.#one(`SELECT id FROM snapshots WHERE goal_id = ? AND origin = 'baseline'`, goalId)
+    return row && str(row['id'])
   }
 
   decisions(goalId: string): Decision[] {
@@ -616,6 +677,7 @@ export class Ledger {
   }
 
   #finish(draft: Draft, digest: string, decisionId?: string): Outcome {
+    if (draft.goal.status === 'active') this.#askAbout(draft)
     const { refused, waitId } = draft.goal.status === 'active' ? this.#plan(draft) : { refused: [] }
     const ended = draft.runs.find(item => item.id === draft.ending?.runId)
     const outcome: Outcome = {
@@ -628,6 +690,41 @@ export class Ledger {
     }
     this.#write(draft, digest, outcome)
     return outcome
+  }
+
+  // A run gets its questions in the event that makes its result final, so exactly once.
+  #askAbout(draft: Draft): void {
+    if (!this.#options.ask) return
+    const ids = new Set([...draft.settled.map(item => item.runId), ...(draft.ending ? [draft.ending.runId] : [])])
+    for (const run of draft.runs.filter(item => ids.has(item.id))) {
+      const dispute = run.report?.verdict === 'dispute' && run.applied === 'none'
+      if (run.status !== 'failed' && run.applied !== 'rejected' && !dispute) continue
+      const asks = this.#questionsFor({ run, intent: intentOf(draft, run), policyVersion: draft.goal.policyVersion, ...(dispute ? { verdict: 'dispute' as const } : {}) })
+      let number = 0
+      for (const { text, options } of asks) {
+        // Programs before B12 let users register any id.
+        while (find(draft.goal.state, askId(run.id, number))) number++
+        const spec: QuestionSpec = {
+          questionId: askId(run.id, number), kind: 'tradeoff', impact: 'none', scope: 'goal', dependsOn: [], expectedChecks: [],
+          usesStatement: false, usesSnapshot: false, options: Object.keys(options),
+        }
+        this.#feedEvent(draft, { e: 'question_registered', spec, expectedVersion: null, by: ENGINE })
+        this.#decide(draft, 'question', { action: 'register', text, options }, find(draft.goal.state, spec.questionId)!.ref, undefined, ENGINE)
+      }
+    }
+  }
+
+  // The end of a run must never depend on the policy, and every answer must lead somewhere.
+  #questionsFor(ended: Ended): readonly Ask[] {
+    const fallback = [ended.verdict === 'dispute' ? DISPUTED : FAILED]
+    try {
+      const usable = this.#options.ask!(structuredClone(ended)).filter(({ text, options }) => hasText(text) && Object.hasOwn(options, 'stop')
+        && Object.keys(options).length > 1 && Object.keys(options).every(id => id === 'stop' || leadsOn(ended, id))
+        && Object.entries(options).every(([id, wording]) => hasText(id) && hasText(wording)))
+      return usable.length > 0 ? usable : fallback
+    } catch {
+      return fallback
+    }
   }
 
   // Applies the command to a copy of the goal. Throws Refused without having written anything.
@@ -648,6 +745,7 @@ export class Ledger {
   #create(command: CommandOf<'create'>, eventId: string, principal: string): Draft {
     if (!hasText(command.goalId) || !hasText(command.baseline)) throw new Refused('invalid_command')
     if (!hasText(command.statement) || !command.criteria.every(item => hasText(item.text))) throw new Refused('text_required')
+    if (!command.criteria.some(item => item.required)) throw new Refused('required_criterion_missing')
     if (!validLimits(command.limits)) throw new Refused('invalid_limits')
     const authority = authorityFrom(command.authority, principal)
     const created = { authority, policyVersion: this.#options.policyVersion }
@@ -682,6 +780,7 @@ export class Ledger {
       }
       case 'register': {
         const { spec, text, options } = command
+        if (isAskId(spec.questionId)) throw new Refused('engine_question')
         const names = spec.options ?? []
         if (!hasText(text) || Object.keys(options).length !== names.length || !names.every(name => hasText(options[name]))) {
           throw new Refused('text_required')
@@ -698,6 +797,7 @@ export class Ledger {
         break
       }
       case 'withdraw':
+        if (isAskId(command.target.questionId)) throw new Refused('engine_question')
         this.#feedEvent(draft, { e: 'question_withdrawn', target: ref(command.target), by: principal })
         this.#decide(draft, 'question', { action: 'withdraw' }, command.target)
         break
@@ -709,6 +809,7 @@ export class Ledger {
       }
       case 'revise': {
         if (!hasText(command.statement) || !command.criteria.every(item => hasText(item.text))) throw new Refused('text_required')
+        if (!command.criteria.some(item => item.required)) throw new Refused('required_criterion_missing')
         this.#feedEvent(draft, {
           e: 'goal_revised', revision: before.goal.goalRevision + 1, statementDigest: digestOf(command.statement),
           criteria: command.criteria.map(criterionOnly),
@@ -804,6 +905,11 @@ export class Ledger {
     if (ticket === 'cancelled') return { v: 'void', reason: 'ticket_cancelled' }
     const check = startCheck(state, intent.work)
     if (check.r === 'stale_intent') return { v: 'void', reason: check.reasons.join(',') }
+    const { permit } = intent.context
+    if (permit !== undefined && chosen(state, permit) !== 'retry') return { v: 'void', reason: 'permit_revoked' }
+    if (intent.context.decided && intent.status === 'open' && !namesEveryChoice(state, intent.work.requires)) return { v: 'void', reason: 'decision_added' }
+    const held = holdOn(state, intent.purpose)
+    if (held) return { v: 'wait', ...held }
     if (ticket === 'needs_human') return { v: 'wait', reason: 'ticket_paused', questions: [] }
     if (check.r === 'blocked') return { v: 'wait', reason: 'blocked', questions: check.blockers.map(item => ref(item.question)) }
     return { v: 'ok' }
@@ -911,28 +1017,44 @@ export class Ledger {
 
   // ---------- Claiming ----------
 
-  // Hands out the oldest work that can start now, if any.
-  claim(owner: string, executor?: string): Claim | undefined {
+  // Hands out the oldest work that can start now, or the given work, if any.
+  claim(owner: string, executor?: string, intentId?: string): Claim | undefined {
     requireText(owner)
     this.settle()
     return this.#database.tx((): Claim | undefined => {
-      const queues = new Map<string, Queue>()
-      for (const row of this.#all(`SELECT id, goal_id, executor FROM intents WHERE status = 'open' ORDER BY seq`)) {
-        if (executor !== undefined && row['executor'] !== executor) continue
-        const goalId = str(row['goal_id'])
-        const queue = queues.get(goalId) ?? this.#queue(this.goal(goalId)!)
-        queues.set(goalId, queue)
-        const intent = queue.intents.find(item => item.id === row['id'])!
-        if (this.#waiting(queue, intent).reason === 'ready') return this.#start(queue.goal, intent, owner)
-      }
-      return undefined
+      const [first] = this.#startable(item => (executor === undefined || item.executor === executor) && (intentId === undefined || item.id === intentId))
+      return first && this.#start(first.goal, first.intent, owner)
     })
   }
 
-  #start({ id: goalId, state }: Goal, intent: Intent, owner: string): Claim {
-    const branch = this.branches(goalId).find(item => item.id === intent.branchId)!
-    // Work that is not stale has the binding it was registered with.
-    const inputSnapshot = intent.definition.candidate ?? bindingAt(branch, state)!.sourceSnapshotId
+  // The work that claim would hand out, oldest first. Only reads: call settle before it.
+  ready(): Ready[] {
+    return this.#database.tx(() => [...this.#startable(() => true)].map(({ goal, intent }) => ({
+      goalId: goal.id, intentId: intent.id, executor: intent.executor, purpose: intent.purpose, access: intent.access,
+      inputSnapshot: this.#inputOf(goal, intent),
+    })))
+  }
+
+  *#startable(wanted: (item: { readonly id: string, readonly executor: string }) => boolean): Generator<{ readonly goal: Goal, readonly intent: Intent }> {
+    const queues = new Map<string, Queue>()
+    for (const row of this.#all(`SELECT id, goal_id, executor FROM intents WHERE status = 'open' ORDER BY seq`)) {
+      if (!wanted({ id: str(row['id']), executor: str(row['executor']) })) continue
+      const goalId = str(row['goal_id'])
+      const queue = queues.get(goalId) ?? this.#queue(this.goal(goalId)!)
+      queues.set(goalId, queue)
+      const intent = queue.intents.find(item => item.id === row['id'])!
+      if (this.#waiting(queue, intent).reason === 'ready') yield { goal: queue.goal, intent }
+    }
+  }
+
+  // Work that is not stale has the binding it was registered with.
+  #inputOf({ id, state }: Goal, { branchId, definition }: Intent): string {
+    return definition.candidate ?? bindingAt(this.branches(id).find(item => item.id === branchId)!, state)!.sourceSnapshotId
+  }
+
+  #start(goal: Goal, intent: Intent, owner: string): Claim {
+    const { id: goalId, state } = goal
+    const inputSnapshot = this.#inputOf(goal, intent)
     this.#run(`INSERT INTO runs (intent_id, goal_id, executor, principal, access, status, owner, authority_version, input_snapshot, claimed_at)
       VALUES (?, ?, ?, ?, ?, 'claimed', ?, ?, ?, ?)`, intent.id, goalId, intent.executor, intent.work.actor, intent.access, owner,
       state.authority.version, inputSnapshot, this.#now())
@@ -947,24 +1069,26 @@ export class Ledger {
 
   #queue(goal: Goal): Queue {
     return {
-      mode: this.dispatchMode(), goal, intents: this.intents(goal.id), runs: this.runs(goal.id),
+      goal, intents: this.intents(goal.id), runs: this.runs(goal.id),
       active: this.#all(`SELECT r.id, r.goal_id, r.executor, r.access, r.status, r.lost_at, i.body ->> '$.root.questionId' AS question
         FROM runs r JOIN intents i ON i.id = r.intent_id WHERE r.ended_at IS NULL ORDER BY r.id`).map(row => ({
         id: num(row['id']), goalId: str(row['goal_id']), questionId: str(row['question']), executor: str(row['executor']),
         access: str(row['access']) as Access, watched: row['lost_at'] === null, unresolved: row['status'] !== 'claimed',
       })),
+      assignments: this.#all(`SELECT id, access, watched FROM occupancy WHERE source = 'assignment' ORDER BY id`).map(row => ({
+        id: str(row['id']), write: row['access'] === 'write', watched: row['watched'] === 1,
+      })),
     }
   }
 
   // Why an open intent cannot be claimed, computed afresh each time. Claiming and the brief share it.
-  #waiting({ mode, goal, intents, runs, active }: Queue, intent: Intent): Waiting {
+  #waiting({ goal, intents, runs, active, assignments }: Queue, intent: Intent): Waiting {
     const { limits, state } = goal
     const { executor, access, purpose, context, work, retryOf } = intent
-    const wait = (reason: WaitReason, more: Pick<Waiting, 'questions' | 'runs'> = {}): Waiting =>
+    const wait = (reason: WaitReason, more: Pick<Waiting, 'questions' | 'runs' | 'assignments'> = {}): Waiting =>
       ({ intentId: intent.id, reason, until: UNTIL[reason], ...more })
     const held = (reason: WaitReason, by: readonly { readonly id: number }[]) => wait(reason, { runs: by.map(item => item.id) })
 
-    if (mode !== 'ledger') return wait('legacy_mode')
     const verdict = this.#qualify(goal, intent)
     if (verdict.v === 'void') return wait('stale')
     if (verdict.v === 'wait') return wait(verdict.reason, verdict.questions.length === 0 ? {} : { questions: verdict.questions })
@@ -986,6 +1110,8 @@ export class Ledger {
     if (unresolved.length > 0) return held('unresolved_run', unresolved)
     const blocking = active.filter(item => (access !== 'none' && item.access === 'write') || (access === 'write' && item.access === 'read' && item.watched))
     if (blocking.length > 0) return held('workspace_busy', blocking)
+    const old = access === 'none' ? [] : assignments.filter(item => item.write || (access === 'write' && item.watched))
+    if (old.length > 0) return wait(old.some(item => !item.watched) ? 'unresolved_run' : 'workspace_busy', { assignments: old.map(item => item.id) })
     // An older candidate that is applied later must not cover a newer one.
     const pending = access === 'write' ? runs.filter(item => item.applied === 'pending' && item.access === 'write') : []
     if (pending.length > 0) return held('pending_result', pending)
@@ -1023,9 +1149,11 @@ export class Ledger {
     return this.#end(runId, { kind: 'report', runId, report: reportFrom(report) })
   }
 
-  fail(runId: number, reason: string, usage?: unknown): RunResult {
+  fail(runId: number, reason: string, usage?: unknown, stop?: Stop): RunResult {
     requireText(reason)
-    return this.#end(runId, { kind: 'fail', runId, reason, ...(usage === undefined ? {} : { usage: plain(usage) }) })
+    return this.#end(runId, {
+      kind: 'fail', runId, reason, ...(usage === undefined ? {} : { usage: plain(usage) }), ...(stop === undefined ? {} : { stop: stopFrom(stop) }),
+    })
   }
 
   // The user confirms that the process of a lost run has ended, and hands in its report if there is one.
@@ -1069,7 +1197,7 @@ export class Ledger {
     if (returned === undefined) {
       const usage = trigger.kind === 'fail' ? trigger.usage : undefined
       setRun(draft, run, { status: 'failed', endedAt, reason: trigger.kind === 'fail' ? trigger.reason : (trigger as { basis: string }).basis,
-        ...(usage === undefined ? {} : { usage }) })
+        ...(usage === undefined ? {} : { usage }), ...(trigger.kind === 'fail' && trigger.stop !== undefined ? { stop: trigger.stop } : {}) })
       return
     }
     const { model, usage, ...report } = returned
@@ -1268,6 +1396,19 @@ export class Ledger {
 
   // ---------- After a restart ----------
 
+  // Every choice of the user that still stands, in the order of the questions.
+  choices(goalId: string): Choice[] {
+    return this.#database.tx(() => {
+      const goal = this.goal(goalId)
+      return (goal?.state.questions ?? []).flatMap(({ ref: target }) => {
+        const option = chosen(goal!.state, target)
+        const shown = option === undefined ? undefined : this.#shown(goal!, target.questionId)
+        const id = this.#lastDecision(goalId, 'answer', target.questionId)
+        return shown && id !== undefined ? [{ id, question: shown.text, choice: shown.options[option!] ?? option! }] : []
+      })
+    })
+  }
+
   // What the goal is, what was decided, what is open, what the evidence is and what the work waits for.
   brief(goalId: string): Brief | undefined {
     // One transaction, so that all parts describe the same moment.
@@ -1279,6 +1420,7 @@ export class Ledger {
       const decisions = this.decisions(goalId)
       const superseded = new Set(decisions.map(item => item.supersedes))
       const active = state.questions.filter(item => item.lifecycle === 'active')
+      const held = goal.status === 'active' ? holdOn(state) : undefined
       return {
         goalId, status: goal.status, statement: goal.statement, goalRevision: state.goal.goalRevision,
         decisions: decisions.filter(item => !['intent', 'retry', 'wait'].includes(item.kind) && !superseded.has(item.id)).slice(-RECENT),
@@ -1294,6 +1436,7 @@ export class Ledger {
         pending: queue.runs.filter(item => item.applied === 'pending').map(item => item.id),
         unresolved: queue.active.filter(item => item.goalId === goalId && item.unresolved).map(item => item.id),
         waiting: queue.intents.filter(item => item.status === 'open').map(item => this.#waiting(queue, item)),
+        ...(held === undefined ? {} : { hold: { reason: held.reason, questions: held.questions.map(item => this.#shown(goal, item.questionId)!) } }),
       }
     })
   }
@@ -1308,6 +1451,7 @@ export class Ledger {
       trigger: { eventId: draft.eventId, kind: draft.command.kind }, statement: goal.statement, measurement: goal.measurement,
       limits: goal.limits, policyVersion: goal.policyVersion, state: goal.state, gaps, intents: draft.intents,
       runs: draft.runs, branches: draft.branches,
+      baseline: this.baseline(goal.id) ?? draft.newSnapshots.find(item => item.origin === 'baseline')!.id,
     }
     const proposals: unknown = this.#options.next(structuredClone(view))
     if (!Array.isArray(proposals)) throw new Error('next must return an array')
@@ -1332,7 +1476,14 @@ export class Ledger {
     if (!validProposal(proposal)) return { reason: 'invalid_proposal' }
     const executor = this.#executors.get(proposal.executor)
     if (!executor) return { reason: 'executor_unregistered' }
+    const held = holdOn(state, purpose)
+    if (held) return { reason: held.reason }
     if (![root, ...requires].every(item => isCurrent(state, item))) return { reason: 'stale_version' }
+    const asked = retryOf === undefined ? [] : engineQuestions(state).filter(item => item.ref.questionId.startsWith(askId(retryOf, '')))
+    const { permit } = proposal
+    if (permit === undefined ? asked.length > 0 : !asked.some(item => sameRef(item.ref, permit)) || chosen(state, permit) !== 'retry') {
+      return { reason: 'permit_required' }
+    }
     const question = find(state, root.questionId)!
     const current = state.candidate.snapshotId
     if (checking) {
@@ -1379,7 +1530,8 @@ export class Ledger {
         ...(proposal.seat === undefined ? {} : { seat: proposal.seat }),
         ...(proposal.produces === undefined ? {} : { produces: proposal.produces }), candidate, measurement: goal.measurement,
       },
-      context: { identity, evidence, materials, reports, reentry: proposal.reentry === true },
+      context: { identity, evidence, materials, reports, reentry: proposal.reentry === true, ...(permit === undefined ? {} : { permit: ref(permit) }),
+        ...(proposal.decided === true ? { decided: true } : {}) },
       ...(retryOf === undefined ? {} : { retryOf }),
       ...(proposal.ticketId === undefined ? {} : { ticketId: proposal.ticketId }),
     }
@@ -1442,52 +1594,6 @@ export class Ledger {
     return draft.newSnapshots.some(item => item.id === id) || this.#one('SELECT 1 FROM snapshots WHERE goal_id = ? AND id = ?', draft.goal.id, id) !== undefined
   }
 
-  // ---------- Dispatch mode ----------
-
-  dispatchMode(): DispatchMode {
-    return str(this.#one('SELECT mode FROM dispatch')!['mode']) as DispatchMode
-  }
-
-  // Old assignments that were claimed and then voided. Nothing records whether their process ended,
-  // so a user has to confirm each of them before the new dispatch may start.
-  legacyUnconfirmed(): string[] {
-    return this.#all(`SELECT id FROM assignments WHERE status = 'void' AND claimed_at IS NOT NULL ORDER BY id`).map(row => str(row['id']))
-  }
-
-  switchDispatch(userId: string, commandId: string, request: DispatchSwitch): DispatchResult {
-    requireText(commandId)
-    const refuse = (reason: Extract<DispatchResult, { readonly r: 'rejected' }>['reason'], pending: readonly string[] = []): DispatchResult =>
-      ({ r: 'rejected', reason, pending })
-    if (!this.#users.has(userId)) return refuse('unknown_user')
-    const principal = 'user:' + userId
-    const id = 'cmd:' + commandId
-    const body = { mode: request.mode, basis: request.basis, confirmed: [...request.confirmed].sort() }
-    const digest = digestOf({ principal, ...body })
-    return this.#database.tx((): DispatchResult => {
-      const prior = this.#one('SELECT digest, mode FROM dispatch_log WHERE command_id = ?', id)
-      if (prior) {
-        if (prior['digest'] === digest) return { r: 'duplicate', mode: str(prior['mode']) as DispatchMode }
-        // Switching belongs to the project, not to a goal.
-        this.#quarantine('', 'dispatch:' + id, digest, body, 'conflicting_duplicate')
-        return refuse('conflicting_duplicate')
-      }
-      if (this.dispatchMode() === body.mode) return refuse('already_in_mode')
-      if (!hasText(body.basis)) return refuse('basis_required')
-      if (body.mode === 'ledger') {
-        const active = this.#all(`SELECT id FROM assignments WHERE status IN ('queued', 'claimed', 'unknown') ORDER BY id`).map(row => str(row['id']))
-        if (active.length > 0) return refuse('legacy_unresolved', active)
-        const unconfirmed = this.legacyUnconfirmed()
-        if (canonical(unconfirmed) !== canonical(body.confirmed)) return refuse('confirmation_mismatch', unconfirmed)
-      } else {
-        const active = this.#all('SELECT id FROM runs WHERE ended_at IS NULL ORDER BY id').map(row => String(num(row['id'])))
-        if (active.length > 0) return refuse('runs_unresolved', active)
-      }
-      this.#run('INSERT INTO dispatch_log (command_id, digest, mode, principal, body, at) VALUES (?, ?, ?, ?, ?, ?)',
-        id, digest, body.mode, principal, canonical(body), this.#now())
-      return { r: 'accepted', mode: body.mode }
-    })
-  }
-
   // ---------- Writing ----------
 
   // Goals first, then the event, then decisions: this order satisfies every foreign key. Citations
@@ -1533,8 +1639,10 @@ export class Ledger {
     if (draft.retracting !== undefined) this.#run('UPDATE observations SET retracted_seq = ? WHERE run_id = ?', seq, draft.retracting)
     for (const run of draft.runs) {
       if (!draft.changedRuns.has(run.id)) continue
+      // A run that ended without a report keeps the reason in its place.
+      const returned = run.stop === undefined ? run.report : { stop: run.stop }
       this.#run('UPDATE runs SET status = ?, applied = ?, model = ?, ended_at = ?, report = ?, usage = ?, reason = ? WHERE id = ?',
-        run.status, run.applied ?? null, run.model ?? null, run.endedAt ?? null, run.report === undefined ? null : canonical(run.report),
+        run.status, run.applied ?? null, run.model ?? null, run.endedAt ?? null, returned === undefined ? null : canonical(returned),
         run.usage === undefined ? null : canonical(run.usage), run.reason ?? null, run.id)
     }
     for (const item of draft.carried) {
@@ -1853,6 +1961,49 @@ function standing(draft: Draft, intent: Intent): 'counts' | 'failed' | 'gone' {
   return run.status === 'failed' || run.applied === 'rejected' || run.retracted ? 'failed' : 'counts'
 }
 
+function askId(runId: number, number: number | ''): string {
+  return `ask:${runId}.${number}`
+}
+
+// Whether work can follow this answer. A dispute is a complete review, which cannot be retried. A check
+// stays the same check whatever is decided, so nothing but a retry repeats it.
+function leadsOn({ verdict, intent }: Ended, option: string): boolean {
+  if (verdict === 'dispute') return Object.hasOwn(DISPUTED.options, option)
+  return option === 'retry' || (!isCheck(intent) && option.startsWith('x:') && hasText(option.slice(2)))
+}
+
+// Only the engine asks under these names, so that no command can take back what the user stopped.
+function isAskId(questionId: unknown): boolean {
+  return typeof questionId === 'string' && questionId.startsWith('ask:')
+}
+
+function engineQuestions(state: GoalState): Question[] {
+  return state.questions.filter(item => item.lifecycle === 'active' && item.origin.from === 'registered' && item.origin.by === ENGINE)
+}
+
+// The option chosen for exactly this version, if it still stands.
+function chosen(state: GoalState, target: QuestionRef): string | undefined {
+  const question = isCurrent(state, target) ? find(state, target.questionId)! : undefined
+  const value = question?.finding?.value
+  return question && questionStatus(state, question.ref) === 'closed' && value && 'optionId' in value ? value.optionId : undefined
+}
+
+// Allowing a retry or stopping, both answers to the engine, decide nothing about the work itself.
+function namesEveryChoice(state: GoalState, requires: readonly QuestionRef[]): boolean {
+  return state.questions.every(({ ref: target, origin }) => origin.from !== 'registered' || origin.spec.kind !== 'tradeoff'
+    || (isAskId(target.questionId) ? [undefined, 'retry', 'stop'] : [undefined]).includes(chosen(state, target)) || requires.some(item => sameRef(item, target)))
+}
+
+// What holds this kind of work back: a stop holds everything, a question without an answer all but checks.
+// Registering, claiming and settling all ask here.
+function holdOn(state: GoalState, purpose?: Purpose): Pick<Hold, 'reason'> & { readonly questions: readonly QuestionRef[] } | undefined {
+  const asked = engineQuestions(state).map(item => ({ ref: ref(item.ref), choice: chosen(state, item.ref) }))
+  const stopped = asked.filter(item => item.choice === 'stop').map(item => item.ref)
+  if (stopped.length > 0) return { reason: 'stopped', questions: stopped }
+  const open = asked.filter(item => item.choice === undefined).map(item => item.ref)
+  return open.length > 0 && purpose !== 'check' && purpose !== 'acceptance' ? { reason: 'paused', questions: open } : undefined
+}
+
 function intentOf(draft: Draft, run: Run): Intent {
   return draft.intents.find(item => item.id === run.intentId)!
 }
@@ -1924,7 +2075,17 @@ function reportFrom({ snapshot, record, text, verdict, model, usage }: RunReport
   }
 }
 
+function stopFrom(stop: Stop): Stop {
+  const { cause, asks } = parseCause(stop)
+  if (cause === undefined) throw new Error('Invalid result')
+  return { cause, ...(asks === undefined ? {} : { asks }) }
+}
+
 const RUNS = `SELECT r.*, EXISTS (SELECT 1 FROM observations o WHERE o.run_id = r.id AND o.retracted_seq IS NOT NULL) AS retracted FROM runs r`
+
+function returnedFrom(value: { readonly stop: Stop } | NonNullable<Run['report']>): Pick<Run, 'report' | 'stop'> {
+  return 'stop' in value ? { stop: value.stop } : { report: value }
+}
 
 function runFrom(row: Row): Run {
   const optional = <K extends string, T>(column: string, key: K, read: (value: SQLOutputValue | undefined) => T) =>
@@ -1936,7 +2097,7 @@ function runFrom(row: Row): Run {
     claimedAt: num(row['claimed_at']), retracted: row['retracted'] === 1,
     ...optional('applied', 'applied', value => str(value) as AppliedState), ...optional('lost_at', 'lostAt', num),
     ...optional('ended_at', 'endedAt', num), ...optional('model', 'model', str), ...optional('usage', 'usage', value => parse(value)),
-    ...optional('report', 'report', value => parse<NonNullable<Run['report']>>(value)), ...optional('reason', 'reason', str),
+    ...(row['report'] === null ? {} : returnedFrom(parse(row['report']))), ...optional('reason', 'reason', str),
   }
 }
 

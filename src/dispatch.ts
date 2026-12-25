@@ -1,6 +1,6 @@
 import { isAbsolute } from 'node:path'
 import type { Executor, Work } from './core/executor.ts'
-import { pending, type Artifact, type Report, type Result, type Ticket } from './core/review.ts'
+import { openRulings, parseCause, pending, type Artifact, type Report, type Result, type Ticket } from './core/review.ts'
 
 // One claimed assignment. Persistence and claiming belong to the store;
 // state transitions belong to the engine.
@@ -17,26 +17,27 @@ export async function dispatch({ ticket, executor, workspace, signal }: Dispatch
   const assignment = pending(ticket)
   if (!assignment) throw new Error('No pending assignment')
   if (executor.id !== assignment.executor) throw new Error('Wrong executor for assignment')
-  if (!workspace.trim() || !isAbsolute(workspace)) throw new Error('Workspace must be an absolute path')
+  const result = await perform(executor, buildWork(ticket, assignment.assignmentId, workspace), signal)
+  return Object.freeze({ assignmentId: assignment.assignmentId, executor: assignment.executor, result })
+}
 
-  const work = buildWork(ticket, assignment.assignmentId, workspace)
+// Runs one piece of work, whatever it belongs to. Only the fields of an allowed result come back.
+export async function perform(executor: Executor, work: Work, signal: AbortSignal): Promise<Result> {
+  if (!work.workspace.trim() || !isAbsolute(work.workspace)) throw new Error('Workspace must be an absolute path')
   requireCapabilities(executor, work)
   signal.throwIfAborted()
 
   const output = await executor.run(work, signal)
   // A cancelled assignment no longer accepts results, even if the executor finished.
   signal.throwIfAborted()
-
-  return Object.freeze({
-    assignmentId: assignment.assignmentId,
-    executor: assignment.executor,
-    result: parseResult(work.role, output),
-  })
+  return parseResult(work.role, output)
 }
 
 function buildWork(ticket: Ticket, assignmentId: string, workspace: string): Work {
   const { goal, criteria } = ticket.task
-  const common = { assignmentId, goal, criteria: Object.freeze([...criteria]), workspace }
+  const rulings = openRulings(ticket).map(({ act, note }) => Object.freeze({ from: 'user' as const, act, ...(note === undefined ? {} : { note }) }))
+  const common = { assignmentId, goal, criteria: Object.freeze([...criteria]), workspace,
+    ...(rulings.length > 0 ? { rulings: Object.freeze(rulings) } : {}) }
   if (ticket.state === 'authoring') {
     const feedback = Object.freeze(lastRevisionRequest(ticket))
     return Object.freeze(ticket.previous
@@ -50,9 +51,13 @@ function buildWork(ticket: Ticket, assignmentId: string, workspace: string): Wor
   throw new Error('No pending assignment')
 }
 
+// What the reviewer objected to in the version the author now changes. A blocked or failed attempt
+// in between does not hide it.
 function lastRevisionRequest(ticket: Ticket): string[] {
-  const last = ticket.history.at(-1)?.result
-  return last?.kind === 'reviewed' && last.verdict === 'revise' ? [...last.evidence] : []
+  if (ticket.state !== 'authoring' || !ticket.previous) return []
+  const { snapshot } = ticket.previous
+  const last = ticket.history.findLast(({ result }) => result.kind === 'reviewed' && result.snapshot === snapshot)?.result
+  return last?.kind === 'reviewed' && last.verdict !== 'pass' ? [...last.evidence] : []
 }
 
 function copyArtifact({ kind, snapshot, evidence }: Artifact): Artifact {
@@ -74,7 +79,7 @@ function parseResult(role: Work['role'], output: unknown): Result {
   const value = record(output)
   switch (value['kind']) {
     case 'blocked':
-      return Object.freeze({ kind: 'blocked', reason: text(value['reason']) })
+      return Object.freeze({ kind: 'blocked', reason: text(value['reason']), ...parseCause(value) })
     case 'submitted': {
       if (role !== 'author') break
       const artifact = record(value['artifact'])

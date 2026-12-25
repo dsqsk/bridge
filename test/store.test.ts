@@ -7,7 +7,7 @@ import { basename, dirname, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { pathToFileURL } from 'node:url'
 import { Worker } from 'node:worker_threads'
-import { cancel, open, pending, type Report, type Result, type Ticket } from '../src/core/review.ts'
+import { cancel, escalate, open, pending, type Report, type Result, type Ticket } from '../src/core/review.ts'
 import { openDatabase, ReportConflict, Store, VersionConflict, type Database } from '../src/store.ts'
 
 const task = (id = 't') => ({
@@ -18,6 +18,8 @@ const submit = (snapshot: string): Result =>
 const review = (snapshot: string, verdict: 'pass' | 'revise' | 'dispute'): Result =>
   ({ kind: 'reviewed', snapshot, verdict, evidence: ['test.log#L12'] })
 const reportFor = (ticket: Ticket, result: Result): Report => ({ ...pending(ticket)!, result })
+const by = { principal: 'user:kun' }
+const basis = { process: '活动监视器里已没有它', ownership: '工作区没有新改动', effects: '没有联网或外部操作' }
 
 function tempDb(t: test.TestContext) {
   const dir = mkdtempSync(join(tmpdir(), 'bridge-b03-'))
@@ -77,10 +79,9 @@ test('a run claimed before a restart is marked unknown and never re-dispatched',
   assert.deepEqual(recovered.map(a => [a.id, a.status, a.reason]),
     [['t/1', 'unknown', 'outcome unknown after restart']])
   assert.deepEqual(store.read('t'), before, 'recovery does not move the ticket')
-  assert.equal(store.claim('engine-2', 'author')?.id, 'u/1', 'other work continues')
-  assert.equal(store.claim('engine-2', 'author'), undefined)
+  assert.equal(store.claim('engine-2'), undefined, 'the lost author may still be writing, so nobody else starts')
   assert.equal(store.assignment('t/1')?.status, 'unknown')
-  assert.deepEqual(store.recover().map(a => a.id), ['u/1'])
+  assert.deepEqual(store.recover(), [])
 
   // Re-saving the same ticket does not re-queue the unknown assignment.
   const same = store.update('t', 1, ticket)
@@ -88,12 +89,20 @@ test('a run claimed before a restart is marked unknown and never re-dispatched',
   assert.equal(store.assignment('t/1')?.status, 'unknown')
   assert.equal(store.assignments('t').length, 1)
 
-  // A human who confirmed the outcome can still record it; or close it as failed.
-  assert.equal(store.report(reportFor(ticket, submit('s1'))).ticket.state, 'reviewing')
-  assert.equal(store.fail('u/1', 'human: session lost, no evidence').status, 'failed')
-  assert.equal(store.claim('engine-2')?.id, 't/2', 'only the confirmed path continues')
-  assert.equal(store.claim('engine-2'), undefined)
-  assert.deepEqual(store.assignments('u').map(a => a.status), ['failed'])
+  // A report that turns up later is refused: nobody can say whose content the workspace holds.
+  const seen = observe(store)
+  assert.throws(() => store.report(reportFor(ticket, submit('s1'))), /Unexpected assignment/)
+  assert.equal(observe(store), seen)
+  // A user who confirmed the end closes it, and the ticket goes on with a run of its own.
+  const stopped = store.update('t', 2, escalate(ticket, 'outcome unknown after restart'))
+  const refused = store.resume({ ...by, commandId: 'r1', taskId: 't', version: stopped.version, ruling: { act: 'retry' } })
+  assert.equal(refused.outcome, 'needs_reconcile')
+  assert.equal(store.reconcile({ ...by, commandId: 'r2', assignmentId: 't/1', basis }).outcome, 'accepted')
+  assert.equal(store.assignment('t/1')?.status, 'failed')
+  assert.equal(store.resume({ ...by, commandId: 'r1', taskId: 't', version: stopped.version, ruling: { act: 'retry' } }).outcome, 'accepted')
+  assert.equal(store.claim('engine-2')?.id, 'u/1', 'other work continues')
+  store.fail('u/1', 'stopped')
+  assert.equal(store.claim('engine-2')?.id, 't/1.1')
 })
 
 test('executor failure closes the assignment with a reason and does not retry', t => {
@@ -243,31 +252,44 @@ test('an executor holds one claimed slot at a time', t => {
   assert.equal(store.claim('engine'), undefined, 'author is busy with t/1')
   store.report(reportFor(ticket, submit('s1')))
   assert.equal(store.claim('engine', 'author')?.id, 'u/1')
+  assert.equal(store.claim('engine'), undefined, 'the review waits until u/1 has stopped writing')
+  store.fail('u/1', 'stopped')
   assert.equal(store.claim('engine')?.id, 't/2')
+  assert.equal(store.claim('engine'), undefined)
   assert.throws(() => store.claim(' '), /Empty owner/)
 })
 
-test('parallel workers racing on one file never double-claim', async t => {
-  const path = tempDb(t)
-  const seed = openStore(t, path)
-  for (const id of ['a', 'b', 'c']) seed.create({ ...open(task(id)), task: { ...task(id), author: 'author-' + id } })
-  seed.close()
-
+// Six threads claim at the same moment, each up to four times. A finished claim is ended by its winner.
+async function race(path: string, finish: boolean): Promise<string[]> {
   const storeUrl = new URL('../src/store.ts', import.meta.url).href
   const source = `
     const { parentPort, workerData } = require('node:worker_threads')
-    import(workerData.storeUrl).then(({ Store }) => {
+    import(workerData.storeUrl).then(async ({ Store }) => {
       const store = new Store(workerData.path, { busyTimeoutMs: 10000 })
       const shared = new Int32Array(workerData.gate)
       Atomics.wait(shared, 0, 0)
       const won = []
-      for (let i = 0; i < 4; i++) { const a = store.claim(workerData.owner); if (a) won.push(a.id) }
+      const end = Date.now() + (workerData.finish ? 400 : 0)
+      let overlap = 0
+      do {
+        for (let i = 0; i < 4; i++) {
+          const a = store.claim(workerData.owner)
+          if (!a) continue
+          won.push(a.id)
+          if (!workerData.finish) continue
+          if (Atomics.add(shared, 1, 1) !== 0) overlap++
+          await new Promise(resolve => setTimeout(resolve, 5))
+          Atomics.sub(shared, 1, 1)
+          store.fail(a.id, 'finished')
+        }
+        await new Promise(resolve => setTimeout(resolve, 2))
+      } while (Date.now() < end)
       store.close()
-      parentPort.postMessage(won)
+      parentPort.postMessage(overlap ? { error: 'two writers at once' } : won)
     }, error => parentPort.postMessage({ error: String(error) }))`
-  const gate = new SharedArrayBuffer(4)
+  const gate = new SharedArrayBuffer(8)
   const workers = Array.from({ length: 6 }, (_, i) =>
-    new Worker(source, { eval: true, workerData: { path, storeUrl, gate, owner: 'w' + i } }))
+    new Worker(source, { eval: true, workerData: { path, storeUrl, gate, finish, owner: 'w' + i } }))
   const results = workers.map(w => new Promise<unknown>((resolve, reject) => {
     w.once('message', resolve)
     w.once('error', reject)
@@ -277,11 +299,30 @@ test('parallel workers racing on one file never double-claim', async t => {
   Atomics.notify(new Int32Array(gate), 0)
   const won = await Promise.all(results)
   for (const item of won) assert.ok(Array.isArray(item), JSON.stringify(item))
-  const ids = (won as string[][]).flat().sort()
-  assert.deepEqual(ids, ['a/1', 'b/1', 'c/1'], 'each assignment claimed exactly once')
+  return (won as string[][]).flat().sort()
+}
 
+test('parallel workers racing on one file never double-claim', async t => {
+  const path = tempDb(t)
+  const seed = openStore(t, path)
+  for (const id of ['a', 'b', 'c']) seed.create({ ...open(task(id)), task: { ...task(id), author: 'author-' + id } })
+  seed.close()
+  assert.deepEqual(await race(path, true), ['a/1', 'b/1', 'c/1'], 'each assignment claimed exactly once, one writer at a time')
+})
+
+test('parallel workers may claim reviews side by side', async t => {
+  const path = tempDb(t)
+  const seed = openStore(t, path)
+  const ids = ['a', 'b', 'c']
+  for (const id of ids) {
+    const { ticket } = seed.create(open({ ...task(id), reviewer: 'reviewer-' + id }))
+    seed.claim('seed', 'author')
+    seed.report(reportFor(ticket, submit('s-' + id)))
+  }
+  seed.close()
+  assert.deepEqual(await race(path, false), ['a/2', 'b/2', 'c/2'], 'each assignment claimed exactly once')
   const check = openStore(t, path)
-  for (const id of ['a', 'b', 'c']) assert.equal(check.assignment(id + '/1')?.status, 'claimed')
+  for (const id of ids) assert.equal(check.assignment(id + '/2')?.status, 'claimed')
 })
 
 // ---------- B11: shared database, migration, backup and way back ----------
@@ -319,10 +360,15 @@ async function oldDatabase(t: test.TestContext) {
 }
 
 const LEGACY_TABLES = ['tickets', 'assignments', 'conflicts']
-const dump = (path: string, tables = LEGACY_TABLES) => {
+// The columns that old programs know.
+const LEGACY_COLUMNS = {
+  tickets: 'id, version, state, body', conflicts: 'id, assignment_id, report, reason, at',
+  assignments: 'id, seq, task_id, executor, status, owner, claimed_at, reason, report',
+}
+const dump = (path: string) => {
   const db = new DatabaseSync(path, { readOnly: true })
   try {
-    return JSON.stringify(tables.map(name => db.prepare(`SELECT * FROM ${name} ORDER BY 1`).all()))
+    return JSON.stringify(Object.entries(LEGACY_COLUMNS).map(([name, columns]) => db.prepare(`SELECT ${columns} FROM ${name} ORDER BY 1`).all()))
   } finally {
     db.close()
   }
@@ -379,11 +425,10 @@ test('M1 an old database keeps every row, gains empty ledger tables and leaves a
 
   const db = opened(t, path)
   assert.equal(dump(path), before)
-  assert.equal(pragma(path, 'user_version'), 1)
-  assert.equal(db.sql.prepare('SELECT mode FROM dispatch').get()!['mode'], 'legacy')
+  assert.equal(pragma(path, 'user_version'), 2)
   const tables = db.sql.prepare(`SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%'`)
     .all().map(row => String(row['name'])).filter(name => !LEGACY_TABLES.includes(name))
-  assert.equal(tables.length, 16)
+  assert.equal(tables.length, 17)
   for (const name of tables) assert.equal(db.sql.prepare(`SELECT count(*) AS n FROM ${name}`).get()!['n'], 0, name)
   db.close()
 
@@ -403,7 +448,7 @@ test('M1 an old database keeps every row, gains empty ledger tables and leaves a
 test('M1 a new database is created in the new format without a backup', t => {
   const path = tempDb(t)
   opened(t, path).close()
-  assert.equal(pragma(path, 'user_version'), 1)
+  assert.equal(pragma(path, 'user_version'), 2)
   assert.deepEqual(backups(path), [])
 })
 
@@ -440,7 +485,7 @@ test('M2 constant writes stop the migration after three attempts and keep the ol
   assert.deepEqual(backups(path), [])
   restore()
   opened(t, path)
-  assert.equal(pragma(path, 'user_version'), 1)
+  assert.equal(pragma(path, 'user_version'), 2)
 })
 
 for (const [name, match, message] of [
@@ -461,7 +506,7 @@ for (const [name, match, message] of [
     assert.deepEqual(backups(path), [])
 
     opened(t, path)
-    assert.equal(pragma(path, 'user_version'), 1)
+    assert.equal(pragma(path, 'user_version'), 2)
     assert.equal(dump(path), before)
   })
 }
@@ -478,34 +523,35 @@ test('M2 a backup that does not match the database stops the migration', async t
   assert.equal(pragma(path, 'user_version'), 0)
 })
 
-test('M3 an old program keeps working in legacy mode and finds nothing to claim in ledger mode', async t => {
+test('M3 an old program works under the same exclusion as everybody else', async t => {
   const { path, Old } = await oldDatabase(t)
   const db = opened(t, path)
-  let old = new Old(path)
+  const old = new Old(path)
+  t.after(() => old.close())
   assert.equal(old.claim('engine')?.id, 't/2')
   const ticket = old.read('t')!.ticket
   assert.equal(old.report(reportFor(ticket, review('s1', 'revise'))).ticket.state, 'authoring')
-  old.claim('engine')
-  old.fail('t/3', 'stopped')
-  old.close()
 
-  db.sql.prepare(`INSERT INTO dispatch_log (command_id, digest, mode, principal, body, at)
-    VALUES ('c1', 'd', 'ledger', 'user:kun', '{}', 1)`).run()
-  old = new Old(path)
-  old.create(open(task('v')))
+  // While somebody writes it finds nothing to claim, and its own writing keeps others out.
+  const store = new Store(db)
+  store.create(open({ ...task('v'), author: 'other' }))
+  assert.equal(store.claim('engine', 'other')?.id, 'v/1')
   assert.equal(old.claim('engine'), undefined)
-  assert.equal(old.assignment('v/1')?.status, 'queued', 'the task waits in the queue')
-  old.close()
+  assert.equal(old.assignment('t/3')?.status, 'queued', 'the task waits in the queue')
+  store.fail('v/1', 'stopped')
+  assert.equal(old.claim('engine')?.id, 't/3')
+  store.create(open({ ...task('w'), author: 'other' }))
+  assert.equal(store.claim('engine'), undefined)
 })
 
 test('M4 a newer format is refused and the file is not touched', t => {
   const path = tempDb(t)
   const db = new DatabaseSync(path)
-  db.exec('CREATE TABLE future (x) ; PRAGMA user_version = 2')
+  db.exec('CREATE TABLE future (x) ; PRAGMA user_version = 3')
   db.close()
   assert.throws(() => openDatabase(path), /newer than this program/)
   assert.throws(() => new Store(path), /newer than this program/)
-  assert.equal(pragma(path, 'user_version'), 2)
+  assert.equal(pragma(path, 'user_version'), 3)
   assert.equal(pragma(path, 'journal_mode'), 'delete', 'not even the journal mode changed')
   assert.deepEqual(readdirSync(dirname(path)), [basename(path)])
 })
@@ -538,4 +584,248 @@ test('M5 restoring the backup loses later writes, passes the checks and lets the
   assert.equal(old.read('later'), undefined, 'writes after the backup are gone')
   assert.equal(old.claim('engine')?.id, 't/2')
   old.close()
+})
+
+// ---------- B12: format 2, exclusion, rulings ----------
+
+// src/store.ts of commit e67add0, the last program that writes format 1. Never edit it.
+const FORMAT1_STORE = new URL('./fixtures/store-e67add0.ts.txt', import.meta.url)
+const FORMAT1_STORE_SHA256 = '3ac9eba47f95e75d87d6e0a7fd372f6e4908ff261c68e7b54f1ec25407f46468'
+
+async function format1Program(t: test.TestContext): Promise<typeof Store> {
+  const dir = mkdtempSync(join(tmpdir(), 'bridge-b12-old-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  mkdirSync(join(dir, 'core'))
+  const source = readFileSync(FORMAT1_STORE)
+  assert.equal(createHash('sha256').update(source).digest('hex'), FORMAT1_STORE_SHA256, 'the old program was changed')
+  writeFileSync(join(dir, 'store.ts'), source)
+  copyFileSync(new URL('../src/core/review.ts', import.meta.url), join(dir, 'core/review.ts'))
+  return (await import(pathToFileURL(join(dir, 'store.ts')).href) as { Store: typeof Store }).Store
+}
+const occupied = (db: Database) => db.sql.prepare('SELECT id, access, watched FROM occupancy ORDER BY id').all()
+  .map(row => [row['id'], row['access'], row['watched']])
+
+for (const [format, program] of [[0, oldProgram], [1, format1Program]] as const) {
+  test(`M6 format ${format} is upgraded with every unfinished run listed, also after an interruption`, async t => {
+    const Old = await program(t)
+    const path = tempDb(t)
+    const old = new Old(path)
+    // claimed, cancelled while claimed, queued, cancelled while queued
+    for (const id of ['c', 'v', 'q', 'w']) old.create(open({ ...task(id), author: 'author-' + id }))
+    old.claim('o', 'author-c')
+    old.claim('o', 'author-v')
+    for (const id of ['v', 'w']) old.update(id, 1, cancel(old.read(id)!.ticket, 'user'))
+    old.close()
+    assert.equal(pragma(path, 'user_version'), format)
+    const before = dump(path)
+
+    const restore = intercept(t, /^PRAGMA user_version = /, () => { throw new Error('disk full') })
+    assert.throws(() => openDatabase(path), /disk full/)
+    restore()
+    assert.equal(pragma(path, 'user_version'), format)
+    assert.deepEqual(backups(path), [])
+
+    const db = opened(t, path)
+    assert.equal(pragma(path, 'user_version'), 2)
+    assert.equal(dump(path), before)
+    assert.equal(backups(path).length, 1)
+    assert.equal(pragma(join(dirname(path), backups(path)[0]!), 'user_version'), format)
+    assert.deepEqual(occupied(db), [['c/1', 'write', 1], ['v/1', 'write', 0]], 'both count as writers')
+
+    const store = new Store(db)
+    store.recoverAndEscalate()
+    assert.equal(store.claim('n'), undefined)
+    assert.equal(store.reconcile({ ...by, commandId: 'k1', assignmentId: 'c/1', basis }).outcome, 'accepted')
+    assert.equal(store.claim('n'), undefined, 'v/1 is still open')
+    assert.equal(store.reconcile({ ...by, commandId: 'k2', assignmentId: 'v/1', basis }).outcome, 'accepted')
+    assert.equal(store.claim('n')?.id, 'q/1')
+  })
+}
+
+test('M7 an old program that was open during the upgrade leaves its ended runs to be confirmed', async t => {
+  const { path } = await oldDatabase(t)
+  const Format1 = await format1Program(t)
+  const old = new Format1(path)
+  t.after(() => old.close())
+  const ticket = old.read('t')!.ticket
+  old.claim('o', 'reviewer')
+  old.create(open(task('x')))
+
+  const store = openStore(t, path)
+  assert.throws(() => new Format1(path), /newer than this program/)
+  assert.equal(old.claim('o', 'author'), undefined, 'the trigger holds for it too')
+  // It cancels without writing when the run ended, so nobody may write yet.
+  old.update('t', old.read('t')!.version, cancel(ticket, 'user'))
+  assert.deepEqual(store.unended(), [{ id: 't/2', access: 'write', watched: false }], 'without a recorded access it counts as a writer')
+  assert.equal(store.claim('n'), undefined)
+  store.reconcile({ ...by, commandId: 'k', assignmentId: 't/2', basis })
+  assert.equal(store.claim('n')?.id, 'x/1')
+})
+
+test('a ticket keeps its own baseline, written together with it', t => {
+  const store = openStore(t, tempDb(t))
+  store.create(open(task()), 'sha256:first')
+  assert.throws(() => store.create(open(task()), 'sha256:second'), /UNIQUE|constraint/i)
+  assert.equal(store.baseline('t'), 'sha256:first')
+  store.create(open(task('u')))
+  assert.equal(store.baseline('u'), undefined, 'a ticket without one, as from an older program')
+  assert.equal(store.baseline('missing'), undefined)
+})
+
+test('several steps in one atomic change either all happen or none', t => {
+  const db = opened(t, tempDb(t))
+  const store = new Store(db)
+  store.create(open(task()))
+  const both = () => { store.create(open(task('u'))); store.claim('engine') }
+  assert.throws(() => db.atomic(() => { both(); throw new Error('stop') }), /stop/)
+  assert.deepEqual([store.read('u'), store.assignment('t/1')?.status], [undefined, 'queued'])
+
+  // A step that fails and is handled takes only itself back.
+  db.atomic(() => {
+    both()
+    assert.throws(() => store.create(open(task())), /UNIQUE|constraint/i)
+  })
+  assert.deepEqual([store.read('u')?.version, store.assignment('t/1')?.status], [1, 'claimed'])
+  assert.throws(() => db.atomic(() => db.atomic(() => {})), /Nested transaction/)
+  assert.throws(() => db.tx(() => db.atomic(() => {})), /Nested transaction/)
+  assert.throws(() => db.tx(() => store.create(open(task('w')))), /Nested transaction/, 'the usual rule is back afterwards')
+})
+
+test('T6 a refused report returns with its record already saved', t => {
+  const path = tempDb(t)
+  const db = opened(t, path)
+  const store = new Store(db)
+  const { ticket } = store.create(open(task()))
+  store.claim('engine')
+  store.report(reportFor(ticket, submit('s1')))
+  const changed = reportFor(ticket, submit('other'))
+  assert.deepEqual(db.atomic(() => store.receive(changed)), { outcome: 'conflict' })
+  // Another connection sees it at once: nothing is left to be written after the answer.
+  assert.equal(openStore(t, path).conflicts('t/1').length, 1)
+  assert.throws(() => store.report(changed), ReportConflict)
+  assert.equal(store.conflicts('t/1').length, 2)
+  // If the whole change fails, nobody was told, and the record goes with it.
+  assert.throws(() => db.atomic(() => { store.receive(changed); throw new Error('stop') }), /stop/)
+  assert.equal(store.conflicts('t/1').length, 2)
+})
+
+test('a cancelled writer holds the workspace until its end is known; a lost reader does not', t => {
+  const store = openStore(t, tempDb(t))
+  const first = store.create(open(task()))
+  store.create(open({ ...task('u'), author: 'other' }))
+  store.claim('engine')
+  store.update('t', 1, cancel(first.ticket, 'user'))
+  assert.equal(store.claim('engine'), undefined, 'told to stop is not the same as stopped')
+  assert.deepEqual(store.unended(), [{ id: 't/1', access: 'write', watched: false }])
+  store.ended('t/1')
+  assert.deepEqual(store.unended(), [])
+  assert.equal(store.claim('engine')?.id, 'u/1')
+
+  const reviewing = store.report(reportFor(store.read('u')!.ticket, submit('s1')))
+  assert.equal(store.claim('engine')?.id, 'u/2')
+  store.create(open({ ...task('w'), author: 'third' }))
+  assert.equal(store.claim('engine'), undefined, 'a review in progress keeps writers out')
+  store.ended('u/2')
+  assert.equal(store.claim('engine'), undefined, 'a claimed run is not over because somebody says so')
+  store.recover()
+  assert.deepEqual(store.unended(), [{ id: 'u/2', access: 'read', watched: false }])
+  assert.equal(store.claim('engine')?.id, 'w/1')
+  assert.equal(reviewing.ticket.state, 'reviewing')
+})
+
+test('a queued writer does not hide a review that may run beside another', t => {
+  const store = openStore(t, tempDb(t))
+  for (const id of ['a', 'b']) {
+    const { ticket } = store.create(open({ ...task(id), reviewer: 'reviewer-' + id }))
+    store.claim('engine', 'author')
+    store.report(reportFor(ticket, submit('s-' + id)))
+  }
+  store.create(open(task('x')))
+  assert.equal(store.claim('engine')?.id, 'a/2')
+  assert.equal(store.claim('engine')?.id, 'b/2')
+  assert.equal(store.claim('engine'), undefined)
+})
+
+function disputed(store: Store, id = 't') {
+  const { ticket } = store.create(open(task(id)))
+  store.claim('engine')
+  const next = store.report(reportFor(ticket, submit('s1')))
+  store.claim('engine')
+  return store.report(reportFor(next.ticket, review('s1', 'dispute')))
+}
+
+test('T5 a ruling counts once, for the version the user saw', t => {
+  const store = openStore(t, tempDb(t))
+  const stopped = disputed(store)
+  const command = { ...by, commandId: 'c1', taskId: 't', version: stopped.version, ruling: { act: 'rework', note: '按意见改' } } as const
+  const stale = store.resume({ ...command, version: stopped.version - 1 })
+  assert.deepEqual(stale, { ...stopped, outcome: 'stale_version' }, 'with the current content')
+  assert.deepEqual(store.rulings('t'), [], 'a refusal does not use up the command')
+
+  const accepted = store.resume(command)
+  assert.equal(accepted.outcome, 'accepted')
+  assert.ok(accepted.outcome === 'accepted' && accepted.version === stopped.version + 1)
+  assert.deepEqual(store.assignments('t').map(a => [a.id, a.status]), [['t/1', 'reported'], ['t/2', 'reported'], ['t/3.1', 'queued']])
+
+  store.claim('engine')
+  store.report(reportFor(store.read('t')!.ticket, submit('s2')))
+  const after = observe(store)
+  assert.deepEqual(store.resume(command), { ...accepted, outcome: 'duplicate' }, 'the original answer, whatever happened since')
+  assert.equal(store.resume({ ...command, ruling: { act: 'review_again' } }).outcome, 'conflict')
+  assert.equal(store.resume({ ...command, principal: 'user:other' }).outcome, 'conflict')
+  assert.equal(store.resume({ ...command, commandId: 'c2' }).outcome, 'stale_version')
+  assert.equal(observe(store), after)
+  assert.equal(store.conflicts('command:c1').length, 2)
+
+  const [ruling, ...rest] = store.rulings('t')
+  assert.deepEqual(rest, [])
+  assert.deepEqual([ruling?.kind, ruling?.principal, ruling?.body], ['resume', 'user:kun', command.ruling])
+})
+
+test('T5 a ruling the ticket does not allow changes nothing', t => {
+  const store = openStore(t, tempDb(t))
+  const stopped = disputed(store)
+  const before = observe(store)
+  const attempt = { ...by, commandId: 'c1', taskId: 't', version: stopped.version }
+  assert.deepEqual(store.resume({ ...attempt, ruling: { act: 'retry' } }), { ...stopped, outcome: 'not_allowed', reason: 'Not allowed after dispute' })
+  assert.equal(store.resume({ ...attempt, taskId: 'missing', ruling: { act: 'retry' } }).outcome, 'unknown_ticket')
+  for (const field of ['commandId', 'principal']) {
+    assert.throws(() => store.resume({ ...attempt, ruling: { act: 'rework' }, [field]: ' ' }), /Empty/)
+  }
+  assert.equal(observe(store), before)
+  assert.equal(store.resume({ ...attempt, ruling: { act: 'review_again' } }).outcome, 'accepted', 'the same command number still works')
+})
+
+test('a confirmation needs all three grounds, counts once and only closes what is open', t => {
+  const store = openStore(t, tempDb(t))
+  store.create(open(task()))
+  const command = { ...by, commandId: 'k1', assignmentId: 't/1', basis }
+  assert.equal(store.reconcile(command).outcome, 'not_open', 'never claimed')
+  store.claim('engine')
+  assert.equal(store.reconcile(command).outcome, 'still_running')
+  store.recoverAndEscalate()
+  for (const key of ['process', 'ownership', 'effects']) {
+    assert.equal(store.reconcile({ ...command, basis: { ...basis, [key]: '  ' } }).outcome, 'basis_required', key)
+    assert.equal(store.reconcile({ ...command, basis: { ...basis, [key]: undefined } as unknown as typeof basis }).outcome, 'basis_required', key)
+  }
+  assert.deepEqual(store.unended().map(item => item.id), ['t/1'])
+  assert.deepEqual(store.rulings('t'), [])
+
+  assert.equal(store.reconcile(command).outcome, 'accepted')
+  assert.deepEqual([store.assignment('t/1')?.status, store.read('t')?.ticket.state], ['failed', 'needs_human'])
+  assert.deepEqual(store.unended(), [])
+  assert.deepEqual(store.rulings('t').map(item => [item.kind, item.body]), [['reconcile', { assignmentId: 't/1', basis }]])
+  assert.equal(store.reconcile(command).outcome, 'duplicate')
+  assert.equal(store.reconcile({ ...command, basis: { ...basis, effects: '发过一封邮件' } }).outcome, 'conflict')
+  assert.equal(store.reconcile({ ...command, commandId: 'k2' }).outcome, 'not_open')
+  assert.equal(store.reconcile({ ...command, commandId: 'k2', assignmentId: 'x/1' }).outcome, 'unknown_assignment')
+})
+
+test('rulings are never changed or removed', t => {
+  const db = opened(t, tempDb(t))
+  const store = new Store(db)
+  const stopped = disputed(store)
+  store.resume({ ...by, commandId: 'c1', taskId: 't', version: stopped.version, ruling: { act: 'review_again' } })
+  assert.throws(() => db.sql.exec(`UPDATE rulings SET principal = 'x'`), /append only/)
+  assert.throws(() => db.sql.exec('DELETE FROM rulings'), /append only/)
 })
