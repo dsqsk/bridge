@@ -1,10 +1,19 @@
 import { createHash } from 'node:crypto'
-import { outcomes } from './core/discussion.ts'
-import type { Discussion } from './discuss.ts'
+import { identityClues, outcomes } from './core/discussion.ts'
+import { IDENTITY_TERMS, type Discussion } from './discuss.ts'
 
 // Compares one agent alone with the full discussion on the same run. The first round is
 // already the single agent's independent answer, so the comparison costs no extra calls.
 // Scoring is blind: the sheet hides who found what and what the others thought of it.
+// A review whose findings name their author cannot be scored blind, so it gets no sheet.
+
+// Letters of the seats whose findings, as the sheet would show them, carry an identity clue.
+// Computed from the record each time, so older records are screened the same way.
+export function exposed(discussion: Discussion): string[] {
+  const names = [...discussion.seats.map(seat => seat.participant), ...IDENTITY_TERMS]
+  return discussion.seats.filter(seat => seat.proposal?.claims.some(claim =>
+    identityClues(claim.text + '\n' + claim.basis, names, discussion.question).length > 0)).map(seat => seat.name)
+}
 
 interface Finding {
   readonly key: string
@@ -26,6 +35,7 @@ function findings(discussion: Discussion): Finding[] {
 }
 
 export function blindSheet(discussion: Discussion): string {
+  if (exposed(discussion).length) throw new Error('Not a valid blind sample: findings carry identity clues')
   const line = (value: string) => value.replace(/\s+/g, ' ').trim()
   return [
     '# 盲评打分表', '',
@@ -61,6 +71,9 @@ export interface Comparison {
   readonly bridge: Score
   // Only what every participant agreed on: could it be acted on without reading the rest?
   readonly agreed: Score
+  // False when the findings carry identity clues: the marks were not given blind and must
+  // not count as a blind sample. Only sheets made before this screen can get here.
+  readonly blind: boolean
 }
 
 export function compare(discussion: Discussion, marks: ReadonlyMap<string, string>): Comparison {
@@ -79,5 +92,6 @@ export function compare(discussion: Discussion, marks: ReadonlyMap<string, strin
     single: Object.fromEntries(discussion.seats.map(seat => [seat.participant, score(all.filter(item => item.author === seat.participant))])),
     bridge: score(all),
     agreed: score(all.filter(item => item.status === 'agreed')),
+    blind: exposed(discussion).length === 0,
   }
 }

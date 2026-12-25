@@ -7,7 +7,7 @@ import {
 } from './core/discussion.ts'
 import type { Discussion, Failure } from './discuss.ts'
 import { nextTask, type Launcher, type NextTask } from './next.ts'
-import { blindSheet, compare, readMarks, type Comparison } from './experiment.ts'
+import { blindSheet, compare, exposed, readMarks, type Comparison } from './experiment.ts'
 
 // Local page over the saved discussions. It reads records and stores what the user decides.
 // Only an explicit confirmation of the task made from a decision starts a discussion;
@@ -68,6 +68,9 @@ export interface DiscussionView extends Summary {
   readonly blind: boolean
   // Shuffled findings to score, present only while blind and complete.
   readonly findings?: readonly { readonly key: string, readonly text: string, readonly basis: string }[]
+  // A complete review whose findings carry identity clues: it stays hidden, gets no sheet
+  // and is not a valid blind sample.
+  readonly unscorable?: true
   readonly comparison?: Comparison
 }
 
@@ -120,7 +123,7 @@ export async function readDiscussion(dir: string, id: string): Promise<Discussio
     const blind = kind === 'review' && !comparison && (saved.status === 'running' || saved.status === 'complete')
     if (blind) return {
       ...base, blind, decided: false, outcomes: [], seats: seats.map(seat => ({ name: seat.name, ...stage(seat) })),
-      ...(saved.status === 'complete' ? { findings: readFindings(blindSheet(saved)) } : {}),
+      ...(saved.status !== 'complete' ? {} : exposed(saved).length ? { unscorable: true as const } : { findings: readFindings(blindSheet(saved)) }),
     }
     const decision = kind === 'question' ? await readDecision(directory) : undefined
     return {
@@ -174,7 +177,8 @@ async function readComparison(directory: string, discussion: Discussion): Promis
 
 export async function saveScore(dir: string, id: string, value: unknown): Promise<void> {
   const view = await readDiscussion(dir, id)
-  if (!view.findings) throw new RequestError(409, view.comparison ? '已经揭晓，打分不能再改' : '这条记录不需要打分')
+  if (!view.findings) throw new RequestError(409, view.comparison ? '已经揭晓，打分不能再改'
+    : view.unscorable ? '意见里有身份线索，不能作为盲样打分' : '这条记录不需要打分')
   const { marks, judgeMinutes, fixMinutes } = (typeof value === 'object' && value !== null ? value : {}) as Record<string, unknown>
   for (const minutes of [judgeMinutes, fixMinutes]) {
     if (typeof minutes !== 'number' || !Number.isInteger(minutes) || minutes < 0 || minutes > 6000) throw new RequestError(400, '用时请填整数分钟')

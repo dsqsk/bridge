@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PROPOSAL_SCHEMA, type Participant, type Stance } from '../src/core/discussion.ts'
 import { discuss, type Discussion } from '../src/discuss.ts'
-import { blindSheet, compare, readMarks } from '../src/experiment.ts'
+import { blindSheet, compare, exposed, readMarks } from '../src/experiment.ts'
 
 function reviewer(id: string, found: string[], stances: Record<string, Stance>, prompts: string[] = []): Participant {
   return {
@@ -55,6 +55,18 @@ test('counts distinct problems for one agent, the discussion and the agreed part
   assert.deepEqual(result.single['three'], { problems: [], wrong: 0, minor: 0, shown: 0 })
   assert.deepEqual(result.bridge, { problems: ['P1'], wrong: 1, minor: 0, shown: 3 })
   assert.deepEqual(result.agreed, { problems: ['P1'], wrong: 0, minor: 0, shown: 2 })
+})
+
+test('findings that name their author make no blind sheet; clean ones score as blind', async t => {
+  const discussion = await review(t)
+  assert.deepEqual(exposed(discussion), [])
+  assert.equal(compare(discussion, readMarks(fill(blindSheet(discussion), () => 'x'))).blind, true)
+  const told = structuredClone(discussion)
+  told.seats[1]!.proposal = { ...told.seats[1]!.proposal!, claims: [{ text: '同一个空指针', basis: '我是 two，跑过一遍' }] }
+  assert.deepEqual(exposed(told), ['B'])
+  assert.throws(() => blindSheet(told), /blind sample/)
+  // A sheet made before the screen still scores, but not as a blind sample.
+  assert.equal(compare(told, readMarks(fill(blindSheet(discussion), () => 'x'))).blind, false)
 })
 
 test('refuses unfinished sheets, foreign marks and incomplete discussions', async t => {

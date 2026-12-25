@@ -12,11 +12,12 @@ import { blindSheet, compare, readMarks } from '../src/experiment.ts'
 import type { Launcher } from '../src/next.ts'
 import { createUi } from '../src/ui.ts'
 
-function mock(id: string, stance: string): Participant {
+// Reviews get claims that do not name their author, as a valid blind sample needs.
+function mock(id: string, stance: string, claim = id): Participant {
   return {
     id, family: id, async check() {},
     async ask(prompt, schema) {
-      if (schema === PROPOSAL_SCHEMA) return { position: id + ' 的结论', claims: [{ text: id + ' 的主张', basis: '依据' }], unknowns: [] }
+      if (schema === PROPOSAL_SCHEMA) return { position: id + ' 的结论', claims: [{ text: claim + ' 的主张', basis: '依据' }], unknowns: [] }
       return { position: id + ' 的最终结论', changed: false,
         responses: [...prompt.matchAll(/"id": "([A-E]\d+)"/g)].map(match => ({ claim: match[1], stance, reason: '理由' })) }
     },
@@ -25,7 +26,7 @@ function mock(id: string, stance: string): Participant {
 
 async function setup(t: TestContext, kind: Kind = 'question', launcher?: Launcher) {
   const dir = await mkdtemp(join(tmpdir(), 'bridge-ui-test-'))
-  const { discussion, directory } = await discuss({ question: '要不要加缓存？', kind, outputDir: dir, participants: [mock('甲', 'disagree'), mock('乙', 'agree')] })
+  const { discussion, directory } = await discuss({ question: '要不要加缓存？', kind, outputDir: dir, participants: [mock('甲', 'disagree', kind === 'review' ? '一号' : '甲'), mock('乙', 'agree', kind === 'review' ? '二号' : '乙')] })
   const server = createUi(dir, launcher)
   server.listen(0, '127.0.0.1')
   await once(server, 'listening')
@@ -140,7 +141,8 @@ test('an unscored review never sends authors, stances or conclusions', async t =
   const { id, directory, get, put } = await setup(t, 'review')
   const { body } = await get('/api/discussions/' + id)
   assert.equal(body.blind, true)
-  assert.deepEqual(body.findings.map((item: any) => item.text).sort(), ['乙 的主张', '甲 的主张'])
+  assert.deepEqual(body.findings.map((item: any) => item.text).sort(), ['一号 的主张', '二号 的主张'])
+  assert.equal(body.unscorable, undefined)
   assert.deepEqual(body.seats[0], { name: 'A', proposed: true, critiqued: true })
   assert.ok(!/"participant"|"stance"|的结论|最终结论|理由/.test(JSON.stringify(body)))
   assert.equal((await put(id, JSON.stringify({ choice: 'A', note: '' }))).status, 409)
@@ -152,10 +154,44 @@ test('an unscored review never sends authors, stances or conclusions', async t =
   assert.ok(!/的主张|"participant"/.test(JSON.stringify(running)))
 })
 
+test('a review whose findings name their author stays hidden, gets no sheet and cannot be scored', async t => {
+  const { id, directory, get, put } = await setup(t, 'review')
+  const file = join(directory, 'discussion.json')
+  const saved = JSON.parse(await readFile(file, 'utf8'))
+  saved.seats[0].proposal.claims[0].basis = '我是 甲，看过调用方'
+  const before = JSON.stringify(saved)
+  await writeFile(file, before)
+  const { body } = await get('/api/discussions/' + id)
+  assert.equal(body.blind, true)
+  assert.equal(body.unscorable, true)
+  assert.equal(body.findings, undefined)
+  assert.ok(!/"participant"|"stance"|的主张|的结论|理由|我是/.test(JSON.stringify(body)))
+  const refused = await put(id, JSON.stringify({ marks: {}, judgeMinutes: 1, fixMinutes: 1 }), undefined, 'score')
+  assert.equal(refused.status, 409)
+  assert.match((await refused.json() as any).error, /身份线索/)
+  assert.throws(() => blindSheet(saved), /blind sample/)
+  await assert.rejects(stat(join(directory, 'sheet.md')))
+  assert.equal(await readFile(file, 'utf8'), before, 'the record is not rewritten')
+})
+
+test('a sheet scored before the screen still reveals, marked as not blind', async t => {
+  const { id, directory, get } = await setup(t, 'review')
+  const file = join(directory, 'discussion.json')
+  const saved = JSON.parse(await readFile(file, 'utf8'))
+  const sheet = blindSheet(saved).replace(/判定：$/gm, '判定：x')
+  await writeFile(join(directory, 'sheet.md'), sheet)
+  saved.seats[1].proposal.claims[0].text = '作为 Claude 我发现：二号 的主张'
+  await writeFile(file, JSON.stringify(saved))
+  const { body } = await get('/api/discussions/' + id)
+  assert.equal(body.blind, false)
+  assert.equal(body.comparison.blind, false)
+  assert.equal(await readFile(join(directory, 'sheet.md'), 'utf8'), sheet)
+})
+
 test('a complete score is readable by the experiment command, reveals the review and is final', async t => {
   const { id, directory, get, put } = await setup(t, 'review')
   const findings = (await get('/api/discussions/' + id)).body.findings
-  const marks = Object.fromEntries(findings.map((item: any) => [item.key, item.text.startsWith('甲') ? 'P1' : 'x']))
+  const marks = Object.fromEntries(findings.map((item: any) => [item.key, item.text.startsWith('一号') ? 'P1' : 'x']))
   const send = (value: object) => put(id, JSON.stringify(value), undefined, 'score')
   const good = { marks, judgeMinutes: 5, fixMinutes: 12 }
   for (const bad of [{}, { ...good, marks: {} }, { ...good, judgeMinutes: -1 }, { ...good, marks: { ...marks, ffffff: 'x' } },
