@@ -9,6 +9,7 @@ import { pathToFileURL } from 'node:url'
 import { Worker } from 'node:worker_threads'
 import { cancel, escalate, open, pending, type Report, type Result, type Ticket } from '../src/core/review.ts'
 import { openDatabase, ReportConflict, Store, VersionConflict, type Database } from '../src/store.ts'
+import { badCalls } from './fixtures/project.ts'
 
 const task = (id = 't') => ({
   id, goal: '修复导出', criteria: ['空表导出含表头'], author: 'author', reviewer: 'reviewer', maxRevisions: 2,
@@ -19,7 +20,7 @@ const review = (snapshot: string, verdict: 'pass' | 'revise' | 'dispute'): Resul
   ({ kind: 'reviewed', snapshot, verdict, evidence: ['test.log#L12'] })
 const reportFor = (ticket: Ticket, result: Result): Report => ({ ...pending(ticket)!, result })
 const by = { principal: 'user:kun' }
-const basis = { process: '活动监视器里已没有它', ownership: '工作区没有新改动', effects: '没有联网或外部操作' }
+const basis = { process: '活动监视器里已没有它', ownership: '工作区没有新改动', effects: '没有联网或外部操作', calls: 1 }
 
 function tempDb(t: test.TestContext) {
   const dir = mkdtempSync(join(tmpdir(), 'bridge-b03-'))
@@ -796,7 +797,7 @@ test('T5 a ruling the ticket does not allow changes nothing', t => {
   assert.equal(store.resume({ ...attempt, ruling: { act: 'review_again' } }).outcome, 'accepted', 'the same command number still works')
 })
 
-test('a confirmation needs all three grounds, counts once and only closes what is open', t => {
+test('a confirmation needs all four grounds, counts once and only closes what is open', t => {
   const store = openStore(t, tempDb(t))
   store.create(open(task()))
   const command = { ...by, commandId: 'k1', assignmentId: 't/1', basis }
@@ -808,6 +809,9 @@ test('a confirmation needs all three grounds, counts once and only closes what i
     assert.equal(store.reconcile({ ...command, basis: { ...basis, [key]: '  ' } }).outcome, 'basis_required', key)
     assert.equal(store.reconcile({ ...command, basis: { ...basis, [key]: undefined } as unknown as typeof basis }).outcome, 'basis_required', key)
   }
+  for (const calls of badCalls) {
+    assert.equal(store.reconcile({ ...command, basis: { ...basis, calls } as typeof basis }).outcome, 'basis_required', String(calls))
+  }
   assert.deepEqual(store.unended().map(item => item.id), ['t/1'])
   assert.deepEqual(store.rulings('t'), [])
 
@@ -817,8 +821,21 @@ test('a confirmation needs all three grounds, counts once and only closes what i
   assert.deepEqual(store.rulings('t').map(item => [item.kind, item.body]), [['reconcile', { assignmentId: 't/1', basis }]])
   assert.equal(store.reconcile(command).outcome, 'duplicate')
   assert.equal(store.reconcile({ ...command, basis: { ...basis, effects: '发过一封邮件' } }).outcome, 'conflict')
+  assert.equal(store.reconcile({ ...command, basis: { ...basis, calls: 2 } }).outcome, 'conflict')
   assert.equal(store.reconcile({ ...command, commandId: 'k2' }).outcome, 'not_open')
   assert.equal(store.reconcile({ ...command, commandId: 'k2', assignmentId: 'x/1' }).outcome, 'unknown_assignment')
+})
+
+test('a confirmation from before calls were asked for is still read as it was written', t => {
+  const path = tempDb(t)
+  const db = opened(t, path)
+  const store = new Store(db)
+  store.create(open(task()))
+  const { calls: _, ...old } = basis
+  const body = { assignmentId: 't/1', basis: old }
+  db.sql.prepare(`INSERT INTO rulings (command_id, digest, ticket_id, ticket_version, kind, principal, body, outcome, at)
+    VALUES ('k0', 'd', 't', 1, 'reconcile', 'user:kun', ?, ?, 1)`).run(JSON.stringify(body), JSON.stringify(store.read('t')))
+  assert.deepEqual(new Store(opened(t, path)).rulings('t').map(item => item.body), [body], 'nothing is filled in')
 })
 
 test('rulings are never changed or removed', t => {

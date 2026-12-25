@@ -66,7 +66,7 @@ class OsLock {
   }
 }
 
-// What a user has to state before a run counts as ended, or a workspace changes hands.
+// What a user has to state before a workspace changes hands.
 export interface Basis {
   // How they know that the process has ended.
   readonly process: string
@@ -78,6 +78,19 @@ export interface Basis {
 
 export function completeBasis(basis: Basis | undefined): basis is Basis {
   return [basis?.process, basis?.ownership, basis?.effects].every(filled)
+}
+
+// What a user has to state before a run counts as ended.
+export interface RunBasis extends Basis {
+  // How many calls it made, or that nobody can tell, which is not zero. Only a record: the run itself
+  // was counted when it was claimed, and stays counted whatever is stated here.
+  readonly calls: number | 'unknown'
+}
+
+export function completeRunBasis(basis: RunBasis | undefined): basis is RunBasis {
+  if (!completeBasis(basis)) return false
+  const { calls } = basis
+  return calls === 'unknown' || (Number.isSafeInteger(calls) && calls >= 0)
 }
 
 function filled(value: unknown): boolean {

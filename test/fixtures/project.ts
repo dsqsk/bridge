@@ -67,3 +67,7 @@ export function project(checkers: readonly Checker[], over: Partial<ProjectOptio
   }
 }
 export const basis = { process: '已在活动监视器确认结束', ownership: '内容由旧进程写入，不采用', effects: '没有联网或外部操作' }
+// The same for one run, with the calls it made.
+export const confirmed = { ...basis, calls: 1 }
+// What does not say how many calls a run made.
+export const badCalls: readonly unknown[] = [undefined, null, '', '1', '不清楚', -1, 1.5, NaN, Infinity, 2 ** 53, true]

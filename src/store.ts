@@ -3,7 +3,7 @@ import { closeSync, fsyncSync, openSync, rmSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { DatabaseSync, type SQLOutputValue } from 'node:sqlite'
 import { accept, escalate, pending, resume, type Report, type Ruling, type Ticket } from './core/review.ts'
-import { completeBasis, type Basis } from './lock.ts'
+import { completeRunBasis, type RunBasis } from './lock.ts'
 
 // Durable tickets and assignments on one SQLite file. Every write runs in a single
 // IMMEDIATE transaction and compares the expected ticket version, so a stale writer,
@@ -71,7 +71,7 @@ export interface ResumeCommand extends UserCommand {
 }
 export interface ReconcileCommand extends UserCommand {
   readonly assignmentId: string
-  readonly basis: Basis
+  readonly basis: RunBasis
 }
 type Done = Stored & { readonly outcome: 'accepted' | 'duplicate' }
 type ResumeRefusal =
@@ -822,7 +822,7 @@ export class Store {
   reconcile(command: ReconcileCommand): ReconcileResult {
     const { assignmentId, basis } = command
     return this.#command<ReconcileRefusal>('reconcile', command, { assignmentId, basis }, () => {
-      if (!completeBasis(basis)) return { outcome: 'basis_required' }
+      if (!completeRunBasis(basis)) return { outcome: 'basis_required' }
       const current = this.assignment(assignmentId)
       if (!current) return { outcome: 'unknown_assignment' }
       if (current.status === 'claimed') return { outcome: 'still_running' }
@@ -830,8 +830,8 @@ export class Store {
       if (!open) return { outcome: 'not_open' }
       this.#db.prepare(`UPDATE assignments SET status = CASE status WHEN 'unknown' THEN 'failed' ELSE status END, ended_at = ? WHERE id = ?`)
         .run(this.#now(), assignmentId)
-      const { process, ownership, effects } = basis
-      return { taskId: current.taskId, body: { assignmentId, basis: { process, ownership, effects } } }
+      const { process, ownership, effects, calls } = basis
+      return { taskId: current.taskId, body: { assignmentId, basis: { process, ownership, effects, calls } } }
     })
   }
 
