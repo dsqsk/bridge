@@ -1,8 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import type { Executor, Work } from '../src/core/executor.ts'
-import { accept, cancel, open, pending, type Result, type Ticket } from '../src/core/review.ts'
-import { dispatch } from '../src/dispatch.ts'
+import { accept, cancel, escalate, open, pending, resume, type Result, type Ticket } from '../src/core/review.ts'
+import { dispatch, perform } from '../src/dispatch.ts'
 
 const workspace = '/tmp/bridge-b01'
 const task = {
@@ -193,4 +193,71 @@ test('executor errors propagate without a report', async () => {
   }
   await assert.rejects(dispatch({ ticket: open(task), executor: failing, workspace, signal: live() }), /exited/)
   assert.ok(pending(open(task)))
+})
+
+// ---------- B12 ----------
+
+async function workOf(ticket: Ticket): Promise<Work> {
+  const executor = mock(pending(ticket)!.executor, [{ kind: 'blocked', reason: 'x' }])
+  await dispatch({ ticket, executor, workspace, signal: live() })
+  return executor.calls[0]!
+}
+
+test('T7 the author gets the objections to the version at hand, also after a dispute or a stop', async () => {
+  const objections = ['src/export.ts#L3 表头缺失']
+  let ticket = await step(open(task), mock('author', [submit('s1')]))
+  ticket = await step(ticket, mock('reviewer', [review('s1', 'dispute', objections)]))
+  ticket = resume(ticket, { act: 'rework', note: '按审阅意见改' })
+  let work = await workOf(ticket)
+  assert.ok(work.role === 'author')
+  assert.deepEqual(work.feedback, objections)
+  assert.deepEqual(work.rulings, [{ from: 'user', act: 'rework', note: '按审阅意见改' }])
+
+  // A blocked and a failed attempt in between hide neither the objections nor what the user decided.
+  ticket = resume(await step(ticket, mock('author', [{ kind: 'blocked', reason: 'x' }])), { act: 'retry' })
+  ticket = resume(escalate(ticket, 'executor error (Error)'), { act: 'retry', note: '网络已恢复' })
+  work = await workOf(ticket)
+  assert.ok(work.role === 'author')
+  assert.deepEqual(work.feedback, objections)
+  assert.deepEqual(work.rulings?.map(item => [item.act, item.note]),
+    [['rework', '按审阅意见改'], ['retry', undefined], ['retry', '网络已恢复']])
+
+  // Once the new version is in, both are done with.
+  ticket = await step(ticket, mock('author', [submit('s2')]))
+  work = await workOf(ticket)
+  assert.equal(work.rulings, undefined)
+  assert.ok(!JSON.stringify(work).includes(objections[0]!), 'a reviewer does not see the earlier review')
+})
+
+test('a blocked result may say why and offer choices; anything else in it is dropped', async () => {
+  const asks = [{ text: '用哪种格式？', options: [{ id: 'csv', text: 'CSV' }, { id: 'tsv', text: 'TSV' }] }]
+  const run = async (extra: object) => (await dispatch({
+    ticket: open(task), workspace, signal: live(), executor: mock('author', [{ kind: 'blocked', reason: 'x', ...extra }]),
+  })).result
+  assert.deepEqual(await run({}), { kind: 'blocked', reason: 'x' })
+  assert.deepEqual(await run({ cause: 'quota', approved: true }), { kind: 'blocked', reason: 'x', cause: 'quota' })
+  assert.deepEqual(await run({ cause: 'tradeoff', asks: [{ ...asks[0], approvedBy: 'user:kun' }] }),
+    { kind: 'blocked', reason: 'x', cause: 'tradeoff', asks })
+
+  const option = (id: string, text = 'x') => ({ id, text })
+  const one = (options: unknown, text = 'x') => ({ cause: 'tradeoff', asks: [{ text, options }] })
+  for (const bad of [
+    { cause: 'approved' }, { cause: 1 }, { asks }, { cause: 'quota', asks }, { cause: 'tradeoff', asks: [] },
+    { cause: 'tradeoff', asks: [asks[0], asks[0], asks[0], asks[0]] }, { cause: 'tradeoff', asks: 'x' },
+    one([option('a')]), one(['a', 'b', 'c', 'd', 'e', 'f'].map(id => option(id))), one([option('a'), option('a')]),
+    one([option('a'), option(' ')]), one([option('a'), option('b', '')]), one([option('a'), option('b')], ' '),
+    one([option('a'), option('b')], 'x'.repeat(501)), one([option('a'), option('b', 'x'.repeat(201))]),
+    one([option('a'), option('x'.repeat(41))]),
+  ]) await assert.rejects(run(bad), /Invalid result/, JSON.stringify(bad).slice(0, 80))
+})
+
+test('work that does not come from a ticket is run under the same rules', async () => {
+  const work: Work = { assignmentId: 'run:1', goal: 'g', criteria: ['c'], workspace, role: 'reviewer',
+    artifact: { kind: 'code', snapshot: 's1', evidence: ['a.ts'] }, decisions: [{ id: 'd1', question: 'q', choice: 'csv' }] }
+  const reviewer = mock('reviewer', [review('s1', 'pass'), submit('s2')])
+  assert.deepEqual(await perform(reviewer, work, live()), review('s1', 'pass'))
+  assert.deepEqual(reviewer.calls[0]?.decisions, work.decisions)
+  await assert.rejects(perform(reviewer, work, live()), /Invalid result/)
+  await assert.rejects(perform(mock('x', [], { readOnly: false, images: false }), work, live()), /read-only/)
+  await assert.rejects(perform(reviewer, { ...work, workspace: 'here' }, live()), /absolute/)
 })

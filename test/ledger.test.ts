@@ -8,8 +8,8 @@ import type { DatabaseSync } from 'node:sqlite'
 import type { QuestionRef, QuestionSpec } from '../src/core/goal.ts'
 import { cancel, escalate, open } from '../src/core/review.ts'
 import {
-  Ledger, type CheckRecord, type Claim, type Command, type CommandResult, type CriterionInput, type LedgerOptions, type Outcome,
-  type Proposal, type Registry, type RunReport, type RunResult, type View,
+  DISPUTED, FAILED, Ledger, type Ask, type CheckRecord, type Claim, type Command, type CommandResult, type CriterionInput, type Ended, type LedgerOptions, type Outcome,
+  type Proposal, type Registry, type RunReport, type RunResult, type Stop, type View,
 } from '../src/ledger.ts'
 import { openDatabase, Store, type Database } from '../src/store.ts'
 
@@ -155,7 +155,7 @@ function failing(db: Database, nth: number, onWrite: () => void = () => undefine
       }
     },
   })
-  return { db: { path: db.path, sql, tx: body => db.tx(body), close: () => db.close() }, writes: () => writes }
+  return { db: { path: db.path, sql, tx: body => db.tx(body), atomic: body => db.atomic(body), close: () => db.close() }, writes: () => writes }
 }
 
 // ---------- Answers ----------
@@ -451,7 +451,7 @@ test('L19 only registered users act, and nobody else can look like one', t => {
   const before = dump(b.db)
   rejected(b.send(answer('csv'), 'a1', 'eve'), 'unknown_user')
   rejected(b.send(answer('csv'), 'a1', 'user:kun'), 'unknown_user')
-  assert.equal(b.ledger.switchDispatch('eve', 's', { mode: 'ledger', basis: 'x', confirmed: [] }).r, 'rejected')
+  rejected(b.send({ kind: 'limits', goalId: GOAL, goalRevision: 1, limits: WIDE }, 's', 'eve'), 'unknown_user')
   assert.equal(dump(b.db), before)
 
   const forged = { ...answer('csv'), userId: 'ann', approved: true, by: 'user:ann' } as unknown as Command
@@ -569,88 +569,87 @@ test('work that no executor could legitimately do is refused', t => {
   assert.deepEqual(statuses(b), [])
 })
 
-// ---------- Dispatch mode ----------
+// ---------- Old tickets and goals in one workspace ----------
 
-const oldTask = (id: string) => open({ id, goal: '旧任务', criteria: ['x'], author: 'author', reviewer: 'author-2', maxRevisions: 1 })
-const switchTo = (b: Bench, mode: 'legacy' | 'ledger', confirmed: readonly string[] = [], id = 'auto-' + ++ids) =>
-  b.ledger.switchDispatch('kun', id, { mode, basis: '旧引擎已停', confirmed })
+const oldTask = (id: string, author = 'author') => open({ id, goal: '旧任务', criteria: ['x'], author, reviewer: 'author-2', maxRevisions: 1 })
 const insertRun = ({ sql }: Database, intentId: string, access: string) => sql.prepare(`INSERT INTO runs
   (intent_id, goal_id, executor, principal, access, status, owner, authority_version, claimed_at)
   VALUES (?, ?, 'author', 'model:a', ?, 'claimed', 'engine', 1, 1)`).run(intentId, GOAL, access)
+const by = { principal: 'user:kun', basis: { process: '已确认结束', ownership: '没有改动', effects: '没有外部操作' } }
 
-test('L30 in either mode the database itself blocks the other dispatch', t => {
-  const b = started(t)
+test('L30 W3 tickets and goals share one rule for the workspace, in every order', t => {
+  // Takes the workspace the given way. Returns whether that was possible.
+  const take = (b: Bench, how: string, n: string): boolean => {
+    const [who, access] = how.split(' ') as [string, 'read' | 'write' | 'none']
+    if (who === 'goal') {
+      nudge(b, [work({ access, executor: n === '1' ? 'author' : 'critic', operation: '第 ' + n + ' 份' })])
+      return b.ledger.claim('engine') !== undefined
+    }
+    const store = new Store(b.db)
+    store.create(oldTask('t' + n, 'old-author-' + n))
+    b.db.sql.prepare('UPDATE assignments SET access = ? WHERE task_id = ?').run(access, 't' + n)
+    return store.claim('engine') !== undefined
+  }
+  for (const first of ['ticket write', 'ticket read', 'goal write', 'goal read']) {
+    for (const second of ['ticket write', 'ticket read', 'goal write', 'goal read', 'goal none']) {
+      const b = running(t)
+      assert.ok(take(b, first, '1'))
+      const allowed = second === 'goal none' || (first.endsWith('read') && second.endsWith('read'))
+      assert.equal(take(b, second, '2'), allowed, first + ', then ' + second)
+      if (second.startsWith('goal')) {
+        assert.deepEqual(waits(b), allowed ? [] : ['workspace_busy'])
+        if (!allowed && first.startsWith('ticket')) assert.deepEqual(b.ledger.brief(GOAL)!.waiting[0]?.assignments, ['t1/1'])
+      }
+    }
+  }
+})
+
+test('L30 an old assignment that is not known to have ended holds the workspace until a user confirms it', t => {
+  for (const how of ['unknown', 'cancelled'] as const) {
+    const b = running(t)
+    const store = new Store(b.db)
+    const { ticket } = store.create(oldTask('t'))
+    store.claim('engine')
+    if (how === 'unknown') store.recoverAndEscalate()
+    else store.update('t', 1, cancel(ticket, 'user'))
+    // Cancelled before it was claimed, so there is nothing to confirm.
+    store.update('v', 1, cancel(store.create(oldTask('v')).ticket, 'user'))
+    nudge(b, [work()])
+    const [waiting] = b.ledger.brief(GOAL)!.waiting
+    assert.deepEqual([waiting?.reason, waiting?.assignments], ['unresolved_run', ['t/1']], how)
+    assert.equal(b.ledger.claim('engine'), undefined)
+    assert.equal(store.reconcile({ ...by, commandId: 'k', assignmentId: 't/1' }).outcome, 'accepted')
+    assert.ok(b.ledger.claim('engine'))
+  }
+})
+
+test('L30 the database refuses overlapping work even without the ledger', t => {
+  const b = running(t)
   const store = new Store(b.db)
-  b.plan.push([work()])
-  const [intent] = b.ok(answer('csv')).intents
-  assert.equal(b.ledger.dispatchMode(), 'legacy')
-  assert.throws(() => insertRun(b.db, intent!, 'write'), /legacy dispatch active/)
+  store.create(oldTask('t'))
+  const [intent] = nudge(b, [work()]).intents
+  store.claim('engine')
+  assert.throws(() => insertRun(b.db, intent!, 'write'), /workspace busy/)
+  store.fail('t/1', 'stopped')
+  insertRun(b.db, intent!, 'write')
+  store.create(oldTask('u'))
+  b.db.sql.exec(`UPDATE assignments SET status = 'claimed', claimed_at = 1 WHERE id = 'u/1'`)
+  assert.equal(store.assignment('u/1')?.status, 'queued')
+})
 
-  assert.deepEqual(switchTo(b, 'ledger'), { r: 'accepted', mode: 'ledger' })
+test('L30 switches made by an older program stay on record and no longer decide anything', t => {
+  const b = started(t)
+  b.db.sql.exec(`INSERT INTO dispatch_log (command_id, digest, mode, principal, body, at) VALUES ('s', 'd', 'legacy', 'user:kun', '{}', 1)`)
+  assert.throws(() => b.db.sql.exec('DELETE FROM dispatch_log'), /append only/)
+  assert.throws(() => b.db.sql.exec(`UPDATE dispatch_log SET mode = 'ledger'`), /append only/)
+  b.plan.push([work()])
+  b.ok(answer('csv'))
+  const run = claim(b)
+  const store = new Store(b.db)
   store.create(oldTask('t'))
   assert.equal(store.claim('engine'), undefined)
-  assert.equal(store.assignment('t/1')?.status, 'queued')
-  insertRun(b.db, intent!, 'write')
-  const refused = switchTo(b, 'legacy')
-  assert.deepEqual(refused, { r: 'rejected', reason: 'runs_unresolved', pending: ['1'] })
-  b.db.sql.exec(`UPDATE runs SET status = 'failed', ended_at = 2`)
-  assert.deepEqual(switchTo(b, 'legacy'), { r: 'accepted', mode: 'legacy' })
+  done(b.ledger.fail(run.runId, 'x'))
   assert.equal(store.claim('engine')?.id, 't/1')
-})
-
-test('L30 switching lists every old assignment that is not known to have ended', t => {
-  const b = started(t)
-  const store = new Store(b.db)
-  const { ticket } = store.create(oldTask('t'))
-  const unresolved = () => assert.deepEqual(switchTo(b, 'ledger', ['t/1']), { r: 'rejected', reason: 'legacy_unresolved', pending: ['t/1'] })
-  unresolved()
-  store.claim('engine')
-  unresolved()
-  store.recover()
-  unresolved()
-  store.fail('t/1', 'checked by hand')
-  store.update('t', 1, cancel(ticket, 'user'))
-
-  // u was claimed when it was cancelled, so its process may still run; v never started.
-  const running = store.create(oldTask('u')).ticket
-  store.claim('engine')
-  store.update('u', 1, cancel(running, 'user'))
-  store.update('v', 1, cancel(store.create(oldTask('v')).ticket, 'user'))
-  assert.deepEqual(b.ledger.legacyUnconfirmed(), ['u/1'])
-  for (const confirmed of [[], ['t/1'], ['u/1', 'v/1']]) {
-    assert.deepEqual(switchTo(b, 'ledger', confirmed), { r: 'rejected', reason: 'confirmation_mismatch', pending: ['u/1'] })
-  }
-  assert.equal(b.ledger.dispatchMode(), 'legacy')
-  assert.equal(b.ledger.switchDispatch('kun', 's', { mode: 'ledger', basis: ' ', confirmed: ['u/1'] }).r, 'rejected')
-  assert.deepEqual(switchTo(b, 'ledger', ['u/1']), { r: 'accepted', mode: 'ledger' })
-  const row = b.db.sql.prepare('SELECT mode, principal, body FROM dispatch_log').get()!
-  assert.deepEqual([row['mode'], row['principal'], JSON.parse(String(row['body']))],
-    ['ledger', 'user:kun', { mode: 'ledger', basis: '旧引擎已停', confirmed: ['u/1'] }])
-})
-
-test('L30 the database refuses an unsafe switch even without the ledger', t => {
-  const b = started(t)
-  const insert = (mode: string) => () => b.db.sql.prepare(`INSERT INTO dispatch_log (command_id, digest, mode, principal, body, at)
-    VALUES (?, 'd', ?, 'user:kun', '{}', 1)`).run('raw-' + ++ids, mode)
-  assert.throws(insert('legacy'), /already in this mode/)
-  new Store(b.db).create(oldTask('t'))
-  assert.throws(insert('ledger'), /legacy assignments unresolved/)
-  const other = started(t)
-  assert.equal(switchTo(other, 'ledger').r, 'accepted')
-  assert.throws(() => other.db.sql.exec('DELETE FROM dispatch_log'), /append only/)
-  assert.throws(() => other.db.sql.exec(`UPDATE dispatch_log SET mode = 'legacy'`), /append only/)
-})
-
-test('L30 a repeated switch returns the first result; other content under the same id is quarantined', t => {
-  const b = started(t)
-  assert.deepEqual(switchTo(b, 'ledger', [], 's1'), { r: 'accepted', mode: 'ledger' })
-  assert.deepEqual(switchTo(b, 'legacy', [], 's2'), { r: 'accepted', mode: 'legacy' })
-  assert.deepEqual(switchTo(b, 'ledger', [], 's1'), { r: 'duplicate', mode: 'ledger' })
-  assert.equal(b.ledger.dispatchMode(), 'legacy', 'a repeat does not switch again')
-  for (let i = 0; i < 2; i++) assert.equal(switchTo(b, 'legacy', [], 's1').r, 'rejected')
-  assert.equal(count(b.db, 'dispatch_log'), 2)
-  assert.equal(count(b.db, 'quarantine'), 1)
-  assert.deepEqual(switchTo(b, 'legacy'), { r: 'rejected', reason: 'already_in_mode', pending: [] })
 })
 
 // ---------- What the user saw ----------
@@ -738,7 +737,6 @@ test('L41 the database keeps what a run, an intent and a snapshot were, and allo
   const { sql } = b.db
   b.plan.push(['1', '2', '3', '4'].map(seat => work({ access: 'none', seat })))
   const intents = b.ok(answer('csv')).intents
-  switchTo(b, 'ledger')
   const set = (table: string, id: unknown, assignment: string) => () =>
     sql.prepare(`UPDATE ${table} SET ${assignment} WHERE id = ?`).run(id as string)
   const run = (intent: string) => {
@@ -809,13 +807,12 @@ const current = (b: Bench, questionId: string, goalId = GOAL): QuestionRef =>
   b.ledger.goal(goalId)!.state.questions.find(item => item.ref.questionId === questionId)!.ref
 const statusOf = (b: Bench, questionId: string, goalId = GOAL) => b.ledger.question(goalId, questionId)?.status
 
-// A goal in ledger mode with wide limits and an answered question about the format.
+// A goal with wide limits and an answered question about the format.
 function running(t: test.TestContext, over: Partial<LedgerOptions> = {}, goal: Partial<Body<'create'>> = {}): Bench {
   const b = bench(t, over)
   b.ok(create({ limits: WIDE, ...goal }))
   b.ok(format())
   b.ok(answer('csv'))
-  assert.equal(switchTo(b, 'ledger').r, 'accepted')
   return b
 }
 // Registers proposals through a command that changes nothing else.
@@ -1775,9 +1772,6 @@ test('L34 every waiting reason is shown with what ends it, and claiming agrees w
   const free = work({ access: 'none' })
   let b = running(t)
   nudge(b, [free])
-  switchTo(b, 'legacy')
-  expect(b, 'legacy_mode')
-  switchTo(b, 'ledger')
   expect(b, 'ready')
   expect(b, 'executor_unregistered', beside(b, { registry: { users: ['kun'], executors: [] } }))
   expect(b, 'identity_changed', beside(b, { registry: { users: ['kun'], executors: [{ id: 'author', principal: 'model:z' }] } }))
@@ -1827,8 +1821,16 @@ test('L34 every waiting reason is shown with what ends it, and claiming agrees w
   done(b.ledger.report(mixed.runId, { snapshot: { id: 's1', base: 'by-hand' } }))
   nudge(b, [reviewOf(b, 'critic')])
   expect(b, 'lineage_unknown')
-  assert.deepEqual([...seen].sort(), ['blocked', 'executor_busy', 'executor_unregistered', 'identity_changed', 'legacy_mode', 'limit_reached',
-    'lineage_unknown', 'not_independent', 'pending_result', 'ready', 'reserved', 'stale', 'ticket_paused', 'unresolved_run', 'workspace_busy'])
+
+  b = running(t, { ask })
+  const failed = begin(b, candidateWork(b))
+  nudge(b, [work({ executor: 'author-2', operation: '另一份' })])
+  done(b.ledger.fail(failed.runId, 'x'))
+  assert.deepEqual(expect(b, 'paused').questions, [current(b, 'ask:1.0')])
+  say(b, 'ask:1.0', 'stop')
+  assert.deepEqual(expect(b, 'stopped').questions, [current(b, 'ask:1.0')])
+  assert.deepEqual([...seen].sort(), ['blocked', 'executor_busy', 'executor_unregistered', 'identity_changed', 'limit_reached', 'lineage_unknown',
+    'not_independent', 'paused', 'pending_result', 'ready', 'reserved', 'stale', 'stopped', 'ticket_paused', 'unresolved_run', 'workspace_busy'])
 })
 
 test('a reopened ledger can say what the goal is, what was decided and what the evidence is', t => {
@@ -2166,18 +2168,469 @@ test('L4 L35 two processes claim at once: neither one intent nor the last ordina
   }
 })
 
-test('L31 switching and claiming at once: only one of them succeeds, in both directions', async t => {
-  const switching = (mode: string) => `return ledger.switchDispatch('kun', 'race', { mode: '${mode}', basis: 'x', confirmed: [] }).r`
+test('L31 W4 two processes claim at once: one of them gets to write, tickets and goals alike', async t => {
   for (let round = 0; round < ROUNDS; round++) {
-    const b = started(t)
-    const [mode, old] = await race(b, [switching('ledger'), `store.create(${JSON.stringify(oldTask('t'))}); return store.claim('engine')`])
-    assert.equal(mode === 'accepted', old === null, JSON.stringify([mode, old]))
-    assert.equal(b.ledger.dispatchMode(), mode === 'accepted' ? 'ledger' : 'legacy')
+    const b = running(t)
+    const store = new Store(b.db)
+    store.create(oldTask('t'))
+    nudge(b, [work({ executor: 'critic' })])
+    const mixed = await race(b, [`return store.claim('a')`, `return ledger.claim('b')`])
+    assert.equal(mixed.filter(item => item !== null).length, 1, JSON.stringify(mixed))
 
     const c = running(t)
-    nudge(c, [work()])
-    const [back, run] = await race(c, [switching('legacy'), `return ledger.claim('engine')`])
-    assert.equal(back === 'accepted', run === null, JSON.stringify([back, run]))
-    assert.equal(count(c.db, 'runs'), back === 'accepted' ? 0 : 1)
+    const other = new Store(c.db)
+    other.create(oldTask('t', 'one'))
+    other.create(oldTask('u', 'two'))
+    const tickets = await race(c, [`return store.claim('a', 'one')`, `return store.claim('b', 'two')`])
+    assert.equal(tickets.filter(item => item !== null).length, 1, JSON.stringify(tickets))
+    assert.equal(count(c.db, 'occupancy'), 1)
+  }
+})
+
+// ---------- B12: questions of the engine, holding, permits ----------
+// Case numbers from here on are those of section 9 in docs/reviews/B12-claude-r3.md.
+
+const ask = ({ run, verdict }: Ended): readonly Ask[] => (verdict === 'dispute' ? [DISPUTED] : run.stop?.asks?.map(({ text, options }) =>
+  ({ text, options: { ...Object.fromEntries(options.map(item => ['x:' + item.id, item.text])), stop: '停止' } })) ?? [FAILED])
+const say = (b: Bench, questionId: string, choose: string, id?: string) => b.ok(answer(choose, current(b, questionId), revision(b)), id)
+const about = (b: Bench, kind: 'reopen' | 'withdraw', questionId: string) =>
+  b.send({ kind, goalId: GOAL, goalRevision: revision(b), target: current(b, questionId) })
+const reopen = (b: Bench, questionId: string): Outcome => {
+  const result = about(b, 'reopen', questionId)
+  if (result.r !== 'accepted') assert.fail(JSON.stringify(result))
+  return result.outcome
+}
+const hold = (b: Bench) => {
+  const found = b.ledger.brief(GOAL)!.hold
+  return found && [found.reason, ...found.questions.map(item => item.ref.questionId)]
+}
+const asked = (b: Bench) => b.ledger.goal(GOAL)!.state.questions.map(item => item.ref.questionId).filter(id => id.startsWith('ask:'))
+const optionsOf = (b: Bench, questionId: string) => Object.keys(b.ledger.question(GOAL, questionId)!.options).sort()
+
+test('N5 N6 registering, claiming and settling treat a question of the engine alike, also after a restart', t => {
+  let b = running(t, { ask })
+  for (const id of ['f1', 'f2', 'f3', 'f4']) addFact(b, id)
+  const [writing] = nudge(b, [candidateWork(b)]).intents
+  nudge(b, [checkFact(b, 'f1')])
+  const failed = claim(b, 'probe')
+  assert.deepEqual(hold(b), undefined)
+  done(b.ledger.fail(failed.runId, 'executor error'))
+
+  // Not answered: registered writing waits, new writing is refused, checks go on and count.
+  assert.deepEqual([waits(b), hold(b)], [['paused'], ['paused', 'ask:1.0']])
+  assert.equal(b.ledger.claim('engine'), undefined)
+  assert.deepEqual(b.ledger.ready(), [])
+  assert.deepEqual(refusals(nudge(b, [candidateWork(b), work({ access: 'none' }), reviewOf(b, 'critic', { requires: [] })])).slice(0, 2), ['paused', 'paused'])
+  const other = begin(b, checkFact(b, 'f2'))
+  done(b.ledger.report(other.runId, record(other, [['exists', 'pass']])))
+  assert.deepEqual(applied(b, other.runId).slice(0, 2), ['reported', 'applied'])
+
+  // Answered with stop: nothing is registered or claimed any more, whatever its purpose.
+  nudge(b, [checkFact(b, 'f3')])
+  say(b, 'ask:1.0', 'stop')
+  assert.deepEqual([waits(b), hold(b)], [['stopped', 'stopped'], ['stopped', 'ask:1.0']])
+  assert.deepEqual(refusals(nudge(b, [checkFact(b, 'f4'), candidateWork(b)])), ['stopped', 'stopped'])
+  b = b.reopen()
+  assert.deepEqual([waits(b), hold(b), b.ledger.claim('engine')], [['stopped', 'stopped'], ['stopped', 'ask:1.0'], undefined])
+
+  // Reopened it is a question without an answer, and another answer lets everything go on.
+  reopen(b, 'ask:1.0')
+  assert.deepEqual(waits(b), ['paused', 'ready'])
+  say(b, 'ask:1.0', 'retry')
+  assert.deepEqual([waits(b), hold(b)], [['ready', 'ready'], undefined])
+  assert.deepEqual(b.ledger.ready().map(item => item.intentId)[0], writing)
+})
+
+test('N5 one stop outweighs every other question', t => {
+  const b = running(t, { ask })
+  addFact(b, 'f1')
+  addFact(b, 'f2')
+  nudge(b, [checkFact(b, 'f1')])
+  nudge(b, [checkFact(b, 'f2', ['exists'], { executor: 'probe-2' })])
+  const [one, two] = [claim(b), claim(b)]
+  done(b.ledger.fail(one.runId, 'x'))
+  done(b.ledger.fail(two.runId, 'x'))
+  assert.deepEqual(hold(b), ['paused', 'ask:1.0', 'ask:2.0'])
+  say(b, 'ask:1.0', 'stop')
+  assert.deepEqual(hold(b), ['stopped', 'ask:1.0'])
+  say(b, 'ask:2.0', 'retry')
+  assert.deepEqual(hold(b), ['stopped', 'ask:1.0'])
+})
+
+test('N6 results that arrive while the goal is held wait, checks only for a stop, and count once afterwards', t => {
+  const b = running(t, { ask })
+  addFact(b, 'f1')
+  addFact(b, 'f2')
+  const failed = begin(b, checkFact(b, 'f1'))
+  done(b.ledger.fail(failed.runId, 'x'))
+  say(b, 'ask:1.0', 'retry')
+  const writer = begin(b, candidateWork(b))
+  const checker = begin(b, checkFact(b, 'f2'))
+  assert.deepEqual(reopen(b, 'ask:1.0').terminate, [], 'neither is stopped')
+  const waiting = done(b.ledger.report(writer.runId, { snapshot: { id: 's1', base: writer.inputSnapshot } }))
+  assert.equal(waiting.run?.applied, 'pending')
+  say(b, 'ask:1.0', 'stop')
+  done(b.ledger.report(checker.runId, record(checker, [['exists', 'pass']])))
+  assert.equal(applied(b, checker.runId)[1], 'pending')
+
+  // Reopened: the check counts, the writing goes on waiting.
+  assert.deepEqual(reopen(b, 'ask:1.0').settled.map(item => [item.runId, item.applied]), [[checker.runId, 'applied']])
+  assert.deepEqual(say(b, 'ask:1.0', 'retry').settled.map(item => [item.runId, item.applied]), [[writer.runId, 'applied']])
+  assert.equal(b.ledger.goal(GOAL)!.state.candidate.snapshotId, 's1')
+  assert.deepEqual(b.ledger.settle(), [])
+  assert.deepEqual(b.ledger.verify(GOAL), [])
+})
+
+test('N7 only answering the question itself lifts a stop', t => {
+  const b = running(t, { ask })
+  nudge(b, [candidateWork(b)])
+  const run = claim(b)
+  done(b.ledger.fail(run.runId, 'x'))
+  say(b, 'ask:1.0', 'stop')
+  const question = (id: string, over: Partial<Body<'register'>> = {}) => b.send(register(revision(b), spec({ questionId: id, options: ['go'] }), over))
+  rejected(about(b, 'withdraw', 'ask:1.0'), 'engine_question')
+  rejected(question('ask:1.0', { expectedVersion: 1 }), 'engine_question')
+  rejected(question('ask:9.0'), 'engine_question')
+  assert.deepEqual(asked(b), ['ask:1.0'])
+
+  // Nothing that changes the goal around it touches the question.
+  b.ok(revise(1, { statement: '换个目标' }))
+  b.ok({ kind: 'measurement', goalId: GOAL, goalRevision: 2, measurement: { start: 'warm' } })
+  b.ok({ kind: 'authority', goalId: GOAL, authority: { version: 2, holds: [], perms: [] } })
+  b.ok({ kind: 'rules', goalId: GOAL, goalRevision: 2, version: 2, rules: [] })
+  b.ok({ kind: 'limits', goalId: GOAL, goalRevision: 2, limits: { ...WIDE, reopen: 20 } })
+  assert.deepEqual(hold(b), ['stopped', 'ask:1.0'])
+  assert.deepEqual(refusals(nudge(b, [candidateWork(b)])), ['stopped'])
+  reopen(b, 'ask:1.0')
+  say(b, 'ask:1.0', 'retry')
+  assert.equal(nudge(b, [candidateWork(b)]).intents.length, 1)
+})
+
+test('N7 without reopenings left, raising the limit is possible while stopped', t => {
+  const b = running(t, { ask }, { limits: { ...WIDE, reopen: 0 } })
+  const run = begin(b, candidateWork(b))
+  done(b.ledger.fail(run.runId, 'x'))
+  say(b, 'ask:1.0', 'stop')
+  rejected(about(b, 'reopen', 'ask:1.0'), 'limit_reached')
+  b.ok({ kind: 'limits', goalId: GOAL, goalRevision: 1, limits: { ...WIDE, reopen: 1 } })
+  reopen(b, 'ask:1.0')
+  assert.deepEqual(hold(b), ['paused', 'ask:1.0'])
+})
+
+for (const when of ['before it is claimed', 'while it runs', 'while its result waits', 'after its result counted'] as const) {
+  test('N8 changing the answer that allowed a retry, ' + when, t => {
+    const b = running(t, { ask })
+    addFact(b, 'g', { impact: 'none' })
+    const proposal = candidateWork(b)
+    const first = begin(b, proposal)
+    done(b.ledger.fail(first.runId, 'x'))
+    const again = (permit?: QuestionRef): Proposal => ({ ...proposal, retryOf: first.runId, ...(permit === undefined ? {} : { permit }) })
+    // Neither without the answer nor with something else in its place.
+    say(b, 'ask:1.0', 'retry')
+    const old = current(b, 'ask:1.0')
+    assert.deepEqual(refusals(nudge(b, [again(), again(current(b, 'format')), again({ ...old, version: 9 })])),
+      ['permit_required', 'permit_required', 'permit_required'])
+    const [retry] = nudge(b, [again(old)]).intents
+    assert.ok(retry)
+
+    const run = when === 'before it is claimed' ? undefined : claim(b)
+    if (when === 'while its result waits') {
+      // Another failure holds the goal, so the finished retry has to wait.
+      done(b.ledger.fail(begin(b, checkFact(b, 'g')).runId, 'x'))
+      done(b.ledger.report(run!.runId, { snapshot: { id: 's1', base: 'base' } }))
+      assert.equal(applied(b, run!.runId)[1], 'pending')
+    }
+    if (when === 'after its result counted') done(b.ledger.report(run!.runId, { snapshot: { id: 's1', base: 'base' } }))
+
+    const outcome = reopen(b, 'ask:1.0')
+    const intent = () => b.ledger.intents(GOAL).find(item => item.id === retry)!
+    if (when === 'after its result counted') {
+      assert.deepEqual([intent().status, applied(b, run!.runId)[1], hold(b)], ['done', 'applied', ['paused', 'ask:1.0']])
+      return
+    }
+    assert.deepEqual([intent().status, intent().reason], ['stale', 'permit_revoked'])
+    assert.deepEqual(outcome.terminate, when === 'while it runs' ? [run!.runId] : [])
+    if (when === 'while it runs') {
+      // It keeps the workspace until it has ended, and what it returns only stays on record.
+      assert.deepEqual(b.ledger.brief(GOAL)!.unresolved, [run!.runId])
+      done(b.ledger.report(run!.runId, { snapshot: { id: 'late', base: 'base' } }))
+      assert.equal(applied(b, run!.runId)[0], 'void')
+    }
+    if (when === 'while its result waits') {
+      assert.deepEqual(applied(b, run!.runId), ['reported', 'discarded', 'permit_revoked'])
+      say(b, 'ask:3.0', 'retry')
+    }
+    assert.equal(b.ledger.goal(GOAL)!.state.candidate.snapshotId, null)
+
+    // Allowed again: exactly one more, under the new answer.
+    say(b, 'ask:1.0', 'retry')
+    assert.deepEqual(refusals(nudge(b, [again(old)])), ['permit_required'])
+    const more = nudge(b, [again(current(b, 'ask:1.0')), again(current(b, 'ask:1.0'))])
+    assert.deepEqual([more.intents.length, refusals(more)], [1, ['already_retried']])
+    assert.equal(b.ledger.intents(GOAL).at(-1)!.context.identity, intent().context.identity)
+  })
+}
+
+test('N15 why an executor stopped is checked, kept, and grants nothing', t => {
+  const b = running(t, { ask })
+  const run = begin(b, candidateWork(b))
+  const options = [{ id: 'stop', text: '甲' }, { id: 'retry', text: '乙' }]
+  const stop = { cause: 'tradeoff', asks: [{ text: '用哪种？', options }], approved: true } as unknown as Stop
+  const before = dump(b.db)
+  for (const bad of [{ cause: 'root' }, {}, { cause: 'quota', asks: stop.asks }, { cause: 'tradeoff', asks: [] },
+    { cause: 'tradeoff', asks: [{ text: 'x'.repeat(501), options }] }]) {
+    assert.throws(() => b.ledger.fail(run.runId, 'blocked', undefined, bad as unknown as Stop), /Invalid/)
+  }
+  assert.equal(dump(b.db), before)
+
+  done(b.ledger.fail(run.runId, 'blocked', undefined, stop))
+  assert.deepEqual(b.ledger.runs(GOAL)[0]?.stop, { cause: 'tradeoff', asks: [{ text: '用哪种？', options }] })
+  assert.deepEqual(b.views.at(-1)!.runs[0]?.stop, b.ledger.runs(GOAL)[0]?.stop, 'the policy sees it')
+  assert.equal(b.ledger.runs(GOAL)[0]?.report, undefined)
+  assert.equal(b.ledger.fail(run.runId, 'blocked', undefined, stop).r, 'duplicate')
+  denied(b.ledger.fail(run.runId, 'blocked', undefined, { cause: 'quota' }), 'conflicting_duplicate')
+  assert.deepEqual([b.ledger.quarantined(GOAL).length, asked(b)], [1, ['ask:1.0']])
+
+  // What the executor calls stop or retry is only one of its options.
+  assert.deepEqual(optionsOf(b, 'ask:1.0'), ['stop', 'x:retry', 'x:stop'])
+  say(b, 'ask:1.0', 'x:stop')
+  assert.equal(hold(b), undefined)
+  assert.deepEqual(b.ledger.choices(GOAL).map(item => [item.question, item.choice]), [['问题 format', '选项 csv'], ['用哪种？', '甲']])
+  assert.deepEqual(b.ledger.verify(GOAL), [])
+})
+
+const asks: Readonly<Record<string, LedgerOptions['ask']>> = {
+  'as given': ask,
+  'that throws': () => { throw new Error('policy bug') },
+  'without stop': () => [{ text: '继续？', options: { retry: '再试' } }],
+  'that is empty': () => [],
+  'that is no list': () => null as unknown as readonly Ask[],
+  'with one bad question among good ones': ended => [...ask(ended), { text: ' ', options: { stop: '停止' } }],
+}
+for (const [name, broken] of Object.entries(asks)) {
+  test('N20 every end that needs the user leads to one question that has a way on; question ' + name, t => {
+    const b = running(t, { ask: broken! })
+    deliver(b, 's1')
+    const failed = begin(b, checkExport(b))
+    done(b.ledger.fail(failed.runId, 'x'))
+    assert.deepEqual([asked(b), optionsOf(b, 'ask:2.0')], [['ask:2.0'], ['retry', 'stop']])
+    say(b, 'ask:2.0', 'retry')
+
+    // A rejected report.
+    const refused = begin(b, checkExport(b, { retryOf: failed.runId, permit: current(b, 'ask:2.0') }))
+    assert.equal(done(b.ledger.report(refused.runId, {})).run?.applied, 'rejected')
+    assert.deepEqual(optionsOf(b, 'ask:3.0'), ['retry', 'stop'])
+    say(b, 'ask:3.0', 'retry')
+
+    // A dispute that counts at once.
+    const review = begin(b, reviewOf(b, 'critic', { requires: [] }))
+    done(b.ledger.report(review.runId, { verdict: 'dispute', text: '异议' }))
+    assert.deepEqual([asked(b), optionsOf(b, 'ask:4.0')], [['ask:2.0', 'ask:3.0', 'ask:4.0'], ['review_again', 'revise', 'stop']])
+    assert.equal(b.ledger.report(review.runId, { verdict: 'dispute', text: '异议' }).r, 'duplicate')
+    say(b, 'ask:4.0', 'review_again')
+    const second = reviewOf(b, 'critic', { requires: [current(b, 'ask:4.0')] })
+    assert.equal(nudge(b, [second]).intents.length, 1)
+    assert.deepEqual(b.ledger.verify(GOAL), [])
+  })
+}
+
+test('N20 a dispute that waits is asked about when it counts, and each of several results on its own', t => {
+  let broken = false
+  const b = running(t, { ask: ended => { if (broken && ended.run.id === 3) throw new Error('policy bug'); return ask(ended) } })
+  addFact(b, 'f')
+  deliver(b, 's1')
+  done(b.ledger.fail(begin(b, checkFact(b, 'f')).runId, 'x'))
+  say(b, 'ask:2.0', 'retry')
+  nudge(b, [reviewOf(b, 'critic', { requires: [] }), reviewOf(b, 'helper', { requires: [], seat: 'second' })])
+  const [one, two] = [claim(b), claim(b)]
+  reopen(b, 'ask:2.0')
+  done(b.ledger.report(one.runId, { verdict: 'dispute', text: '一' }))
+  done(b.ledger.report(two.runId, { verdict: 'dispute', text: '二' }))
+  assert.deepEqual([applied(b, one.runId)[1], applied(b, two.runId)[1], asked(b)], ['pending', 'pending', ['ask:2.0']])
+
+  broken = true
+  const outcome = say(b, 'ask:2.0', 'retry')
+  assert.deepEqual(outcome.settled.map(item => [item.runId, item.applied]), [[one.runId, 'none'], [two.runId, 'none']])
+  assert.deepEqual(asked(b), ['ask:2.0', 'ask:3.0', 'ask:4.0'])
+  for (const id of ['ask:3.0', 'ask:4.0']) assert.deepEqual(optionsOf(b, id), ['review_again', 'revise', 'stop'])
+})
+
+test('N20 a lost run is asked about once its end is confirmed, a revoked one never', t => {
+  const b = running(t, { ask })
+  const lost = begin(b, candidateWork(b))
+  b.ledger.recover()
+  assert.deepEqual(asked(b), [])
+  done(b.ledger.reconcile('kun', lost.runId, '进程已结束'))
+  assert.deepEqual([asked(b), optionsOf(b, 'ask:1.0')], [['ask:1.0'], ['retry', 'stop']])
+  say(b, 'ask:1.0', 'retry')
+  const revoked = begin(b, candidateWork(b, { requires: [current(b, 'format')] }))
+  reopen(b, 'format')
+  done(b.ledger.fail(revoked.runId, 'terminated'))
+  assert.deepEqual(asked(b), ['ask:1.0'])
+})
+
+test('N20 a question number that is taken does not keep a run from ending', t => {
+  // Older programs let users register any id.
+  const b = running(t, { ask })
+  const run = begin(b, candidateWork(b))
+  const state = JSON.parse(String(b.db.sql.prepare('SELECT body FROM goals').get()!['body'])) as { questions: { ref: { questionId: string } }[] }
+  const taken = state.questions.find(item => item.ref.questionId === 'format')!
+  taken.ref.questionId = 'ask:1.0'
+  Object.assign((taken as unknown as { origin: { spec: { questionId: string } } }).origin.spec, { questionId: 'ask:1.0' })
+  b.db.sql.prepare('UPDATE goals SET body = ?').run(JSON.stringify(state))
+  done(b.ledger.fail(run.runId, 'x'))
+  assert.deepEqual(asked(b), ['ask:1.0', 'ask:1.1'])
+  assert.deepEqual(optionsOf(b, 'ask:1.1'), ['retry', 'stop'])
+  assert.deepEqual(refusals(nudge(b, [candidateWork(b)])), ['paused'])
+})
+
+test('N22 a goal always has a required criterion', t => {
+  const b = bench(t)
+  const none = [[], [criterion({ required: false })]]
+  for (const criteria of none) rejected(b.send(create({ criteria }), 'c1'), 'required_criterion_missing')
+  assert.equal(b.ledger.goal(GOAL), undefined)
+  const created = b.ok(create(), 'c1')
+  const before = dump(b.db)
+  for (const criteria of none) rejected(b.send(revise(1, { criteria }), 'r1'), 'required_criterion_missing')
+  assert.equal(dump(b.db), before)
+  const revised = b.ok(revise(1, { criteria: [criterion(), criterion({ criterionId: 'more', required: false })] }), 'r1')
+  assert.equal(revised.goalRevision, 2)
+  assert.deepEqual(b.send(create(), 'c1'), { r: 'duplicate', outcome: created })
+})
+
+test('T6 a ticket and the work tied to it change together or not at all', t => {
+  const b = running(t)
+  const store = new Store(b.db)
+  store.create(oldTask('t'))
+  nudge(b, [candidateWork(b, { ticketId: 't' })])
+  const step = () => {
+    const { ticket, version } = store.read('t')!
+    store.update('t', version, cancel(ticket, 'user'))
+    return b.ledger.settle()
+  }
+  const before = dump(b.db)
+  assert.throws(() => b.db.atomic(() => {
+    assert.equal(step().length, 1)
+    throw new Error('stop')
+  }), /stop/)
+  assert.equal(dump(b.db), before)
+  for (let nth = 1; ; nth++) {
+    const faulty = failing(b.db, nth)
+    const ledger = beside(b, {}, faulty.db)
+    try {
+      b.db.atomic(() => {
+        const { ticket, version } = store.read('t')!
+        store.update('t', version, cancel(ticket, 'user'))
+        ledger.settle()
+      })
+    } catch (error) {
+      assert.match(String(error), /injected failure/)
+      assert.equal(dump(b.db), before, 'after failed write ' + nth)
+      continue
+    }
+    assert.ok(nth > 2)
+    break
+  }
+  assert.deepEqual([store.read('t')!.ticket.state, b.ledger.intents(GOAL).at(-1)!.status], ['cancelled', 'stale'])
+})
+
+test('ready lists what claim would hand out, in order, and changes nothing', t => {
+  const b = running(t)
+  nudge(b, [work({ access: 'none' }), candidateWork(b, { executor: 'critic' }), work({ executor: 'helper', operation: '第三份' })])
+  const before = dump(b.db)
+  const ready = b.ledger.ready()
+  assert.equal(dump(b.db), before)
+  assert.deepEqual(ready.map(item => [item.goalId, item.executor, item.purpose, item.access, item.inputSnapshot]), [
+    [GOAL, 'author', 'work', 'none', 'base'], [GOAL, 'critic', 'work', 'write', 'base'], [GOAL, 'helper', 'work', 'write', 'base'],
+  ])
+  // A particular one, although others are older.
+  assert.equal(b.ledger.claim('engine', 'helper', ready[2]!.intentId)?.intentId, ready[2]!.intentId)
+  assert.deepEqual(b.ledger.ready().map(item => item.intentId), [ready[0]!.intentId])
+  assert.equal(b.ledger.claim('engine', 'critic', ready[1]!.intentId), undefined, 'no longer possible')
+  assert.equal(b.ledger.claim('engine', 'helper', ready[0]!.intentId), undefined, 'of somebody else')
+})
+
+test('N10 work that rests on every choice is registered anew when one is added before it begins', t => {
+  const b = running(t, { ask })
+  const other = (id: string) => b.ok(register(revision(b), spec({ questionId: id, options: ['a', 'b'] })))
+  const named = [current(b, 'format')]
+  const [open, plain] = nudge(b, [candidateWork(b, { requires: named, decided: true }), work({ access: 'none' })]).intents
+  other('size')
+  assert.deepEqual(statuses(b), ['open', 'open'], 'a question alone changes nothing')
+  assert.deepEqual(say(b, 'size', 'a').stale, [open])
+  assert.equal(b.ledger.intents(GOAL).find(item => item.id === open)?.reason, 'decision_added')
+  assert.ok(plain)
+
+  // Once it has begun, it goes on; only a change of what it names stops it.
+  assert.ok(claim(b))
+  const run = begin(b, candidateWork(b, { executor: 'critic', requires: [...named, current(b, 'size')], decided: true }))
+  other('more')
+  assert.deepEqual(say(b, 'more', 'b').terminate, [])
+  assert.deepEqual(reopen(b, 'size').terminate, [run.runId])
+})
+
+test('N10 only the engine\'s own questions can be answered with retry or stop without deciding something about the work', t => {
+  const b = running(t, { ask })
+  const [open] = nudge(b, [candidateWork(b, { requires: [current(b, 'format')], decided: true })]).intents
+  b.ok(register(revision(b), spec({ questionId: 'policy', options: ['retry', 'stop'] })))
+  assert.deepEqual(say(b, 'policy', 'retry').stale, [open], 'a question of the user that happens to offer retry')
+
+  // An answered stop holds registered work back and does not void it (4.3).
+  const failed = begin(b, work({ access: 'none' }))
+  const named = [current(b, 'format'), current(b, 'policy')]
+  const [waiting] = nudge(b, [candidateWork(b, { requires: named, decided: true })]).intents
+  b.ledger.fail(failed.runId, 'crash')
+  const [question] = asked(b)
+  assert.deepEqual(say(b, question!, 'stop').stale, [])
+  assert.deepEqual([b.ledger.intents(GOAL).find(item => item.id === waiting)?.status, hold(b)?.[0]], ['open', 'stopped'])
+})
+
+test('N8 only the answer retry permits a retry, not another choice about the same run', t => {
+  const b = running(t, { ask: () => [{ text: '用哪种？', options: { 'x:a': '甲', retry: '再试', stop: '停止' } }] })
+  const { runId } = begin(b, work({ access: 'none' }))
+  b.ledger.fail(runId, 'crash')
+  const [question] = asked(b)
+  say(b, question!, 'x:a')
+  const outcome = nudge(b, [work({ access: 'none', retryOf: runId, permit: current(b, question!) })])
+  assert.deepEqual([outcome.intents, outcome.refused.map(item => item.reason)], [[], ['permit_required']])
+})
+
+// C2 of the code review.
+test('N20 a question that leaves no way on is replaced by the fixed one for this kind of end', t => {
+  const only = (options: Record<string, string>) => () => [{ text: '怎么办？', options }]
+  for (const [options, expected] of [
+    [{ stop: '停止' }, ['retry', 'stop']], [{ 'x:a': '甲', stop: '停止' }, ['stop', 'x:a']],
+  ] as const) {
+    const b = running(t, { ask: only(options) })
+    b.ledger.fail(begin(b, work({ access: 'none' })).runId, 'crash')
+    assert.deepEqual(Object.keys(b.ledger.question(GOAL, asked(b)[0]!)!.options).sort(), expected)
+  }
+  // A review that disputes has ended well, so it cannot be retried.
+  for (const options of [{ stop: '停止' }, { retry: '再试', stop: '停止' }]) {
+    const b = running(t, { ask: only(options as Record<string, string>) })
+    deliver(b, 's1')
+    b.ledger.report(begin(b, reviewOf(b, 'critic', { requires: [] })).runId, { verdict: 'dispute', text: '异议' })
+    assert.deepEqual(Object.keys(b.ledger.question(GOAL, asked(b)[0]!)!.options).sort(), ['review_again', 'revise', 'stop'])
+  }
+})
+
+// D1 of the second code review.
+test('N20 every option of a question has to lead somewhere for this kind of end', t => {
+  const given = (options: readonly string[]) => () => [{ text: '怎么办？', options: Object.fromEntries(options.map(id => [id, id])) }]
+  const fixed = { dispute: ['review_again', 'revise', 'stop'], work: ['retry', 'stop'], check: ['retry', 'stop'] }
+  const cases: readonly (readonly [keyof typeof fixed, readonly string[], boolean])[] = [
+    ['dispute', ['other', 'stop'], false], ['dispute', ['retry', 'revise', 'stop'], false], ['dispute', ['stop', 'x:a'], false],
+    ['dispute', ['revise', 'stop'], true], ['dispute', ['review_again', 'stop'], true],
+    ['work', ['other', 'stop'], false], ['work', ['retry', 'revise', 'stop'], false], ['work', ['stop', 'x:'], false],
+    ['work', ['retry', 'stop', 'x:a'], true], ['work', ['stop', 'x:a'], true],
+    // Whatever is decided, a check is only repeated by a retry.
+    ['check', ['stop', 'x:a'], false], ['check', ['retry', 'stop', 'x:a'], false], ['check', ['retry', 'stop'], true],
+  ]
+  for (const [end, options, kept] of cases) {
+    const b = running(t, { ask: given(options) })
+    if (end !== 'work') deliver(b, 's1')
+    if (end === 'dispute') b.ledger.report(begin(b, reviewOf(b, 'critic', { requires: [] })).runId, { verdict: 'dispute', text: '异议' })
+    else b.ledger.fail(begin(b, end === 'check' ? checkExport(b) : candidateWork(b)).runId, 'x')
+    assert.deepEqual(optionsOf(b, asked(b)[0]!), kept ? options : fixed[end], end + ' ' + options.join())
   }
 })
