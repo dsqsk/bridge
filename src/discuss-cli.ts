@@ -1,13 +1,13 @@
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { parseArgs } from 'node:util'
-import { quotaBilling, readConfirmation } from './codex-billing.ts'
 import { discuss } from './discuss.ts'
-import { NativeParticipant, statedBilling, type Family } from './participants.ts'
+import { NativeParticipant, recordedBilling, statedBilling, type Family, type Statement } from './participants.ts'
 
 // npm run discuss -- [--config file] [--live] [--review material.txt] "question"
 // --review appends the file to the question and asks for defects in it.
 // Without --live it only checks clients, login and billing and shows what would be called.
+// A complete review is scored blind, so its report is not printed: score it first.
 
 const { values, positionals } = parseArgs({
   allowPositionals: true,
@@ -15,7 +15,7 @@ const { values, positionals } = parseArgs({
 })
 const task = positionals.join(' ').trim()
 if (!task) {
-  console.error('用法：npm run discuss -- [--config 文件] [--live] "问题"')
+  console.error('用法：npm run discuss -- [--config 文件] [--live] [--review 材料文件] "问题"')
   process.exit(2)
 }
 
@@ -26,10 +26,12 @@ interface Entry {
   readonly client: Family
   readonly executable: string
   readonly model?: string
-  // Codex: the record written by its confirmation script, checked against live usage.
+  // Codex: the record written by its confirmation script, checked against live usage. It
+  // must name the real path the check finds.
   readonly confirmationFile?: string
-  // Other clients: the version and time the user checked the account settings.
-  readonly billing?: { readonly version: string, readonly confirmedAt: string }
+  // Other clients: what the user checked in the account settings. Real path, version and
+  // account digest as the check prints them, and when.
+  readonly billing?: Statement
 }
 
 const file = resolve(values.config)
@@ -45,7 +47,7 @@ const participants = config.participants.map(({ id, client, executable, model, c
     },
     ...(model ? { model } : {}),
     billing: client === 'codex'
-      ? quotaBilling({ confirmation: async () => confirmationFile ? readConfirmation(resolve(confirmationFile)) : undefined })
+      ? confirmationFile ? recordedBilling(resolve(confirmationFile)) : async () => ({ kind: 'unknown' })
       : statedBilling(billing),
   })
 })
@@ -57,14 +59,30 @@ if (!values.live) {
   console.log('预检：不调用模型，不消耗额度。')
   await Promise.all(participants.map(async item => {
     const state = await item.check(stop.signal).then(() => '可用', (error: Error) => '不可用，' + error.message)
-    console.log('- ' + item.id + '：' + state)
+    // What a statement has to name. Only the account digest is shown.
+    const seen = state === '可用' ? undefined : item.observed()
+    console.log('- ' + item.id + '：' + state + (seen ? '\n  本次检查到：路径 ' + seen.path + '，版本 ' + seen.version
+      + (seen.account ? '，账户 ' + seen.account : '') : ''))
   }))
   console.log('加上 --live 后，每个可用的参与者最多被调用 2 次，合计最多 ' + participants.length * 2 + ' 次。')
 } else {
   const { discussion, directory } = await discuss({
     question, kind: values.review ? 'review' : 'question', participants, outputDir: resolve('.bridge/discussions'), signal: stop.signal,
   })
-  console.log(await readFile(join(directory, 'report.md'), 'utf8'))
+  if (discussion.kind === 'review' && discussion.status === 'complete') {
+    // Authors, stances and critiques would spoil the blind score.
+    console.log('审阅已完成。打分前不显示作者、互评和报告。')
+    console.log('打分：在网页打开这场审阅，或运行 npm run experiment -- sheet ' + directory)
+  } else if (discussion.kind === 'review') {
+    // Never scored, still never shown unasked: only the state and the fixed failure reasons.
+    console.log('审阅未完整结束（' + discussion.status + '），不能打分，也不显示作者、意见和互评。')
+    for (const { name, phase, reason } of discussion.failures) {
+      console.log('- 参与者 ' + name + ' 在' + (phase === 'propose' ? '独立回答' : '互相质疑') + '阶段停止：' + reason)
+    }
+    console.log('确实要看时，打开记录目录里的 report.md。')
+  } else {
+    console.log(await readFile(join(directory, 'report.md'), 'utf8'))
+  }
   console.log('记录：' + directory)
   if (discussion.status !== 'complete') process.exitCode = 1
 }

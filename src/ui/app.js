@@ -99,8 +99,9 @@ function renderView(view) {
       el('li', {}, '参与者 ' + item.name + ' 在' + (item.phase === 'propose' ? '独立回答' : '互相质疑') + '阶段停止：' + item.reason))),
     !settled && progress(view),
     view.findings && score(view),
+    view.unscorable && el('p', { class: 'warn' }, '有参与者在意见里透露了身份，这场审阅不能作为盲样打分，所以不生成打分表，页面也不显示作者和互评。确实要看时，打开记录目录里的 report.md。'),
     view.comparison && compared(view),
-    review && settled && view.status !== 'complete' && el('p', { class: 'warn' }, '这次审阅没有完整结束，不能计入对照实验。是否补做由你决定。'),
+    review && settled && view.status !== 'complete' && el('p', { class: 'warn' }, '这次审阅没有完整结束，不能计入对照实验，页面也不显示作者、意见和互评。是否补做由你决定。'),
     !review && settled && voices.length > 0 && decide(view, voices),
     view.decision && nextStep(view),
     !review && settled && !voices.length && el('p', { class: 'quiet' }, '没有收到任何回答，所以没有需要你决定的内容。'),
@@ -223,6 +224,7 @@ function compared(view) {
     [item.problems.length, item.wrong, item.minor, item.shown].map(value => el('td', {}, String(value))))
   return el('section', { class: 'decide' }, el('h2', {}, '打分结果'),
     el('p', { class: 'quiet' }, '重复的问题只算一次。单个任务说明不了结论，要等全部任务打完再判断。'),
+    !view.comparison.blind && el('p', { class: 'warn' }, '意见里有身份线索，这次打分不算有效盲样，不要计入对照实验。'),
     el('table', { class: 'scores' },
       el('thead', {}, el('tr', {}, ['', '真实问题', '不成立', '不值得改', '要读的条数'].map(text => el('th', {}, text)))),
       el('tbody', {}, Object.entries(single).map(([name, item]) => row('单独 ' + name, item)), row('多方合计', bridge), row('只看共识', agreed))))

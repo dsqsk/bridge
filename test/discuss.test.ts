@@ -3,7 +3,9 @@ import assert from 'node:assert/strict'
 import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { PROPOSAL_SCHEMA, ParticipantError, parseCritique, parseProposal, type Participant } from '../src/core/discussion.ts'
+import {
+  DISCUSSION_LIMITS, PROPOSAL_SCHEMA, ParticipantError, identityClues, parseCritique, parseProposal, proposalPrompt, type Participant,
+} from '../src/core/discussion.ts'
 import { discuss } from '../src/discuss.ts'
 
 const proposal = (name: string) => ({ position: name + ' 的结论', claims: [{ text: name + ' 的主张', basis: name + ' 的依据' }], unknowns: [] })
@@ -111,6 +113,78 @@ test('cancelling stops before the second round and keeps the first answers', asy
   assert.equal(discussion.status, 'cancelled')
   assert.equal(last.prompts.length, 1)
   assert.equal(discussion.seats[0]!.proposal?.position, '甲 的结论')
+})
+
+test('a cancel during the second checks sends no second question', async t => {
+  const stop = new AbortController()
+  let checks = 0
+  const first = mock('甲', { check: async () => { if (++checks === 2) stop.abort() } })
+  const second = mock('乙')
+  const { discussion, saved } = await run(t, [first, second], stop.signal)
+  assert.equal(discussion.status, 'cancelled')
+  assert.equal(first.prompts.length, 1)
+  assert.equal(second.prompts.length, 1)
+  assert.equal(saved.seats[0].proposal.position, '甲 的结论', 'first answers are kept')
+  assert.ok(saved.seats.every((seat: any) => seat.critique === undefined))
+  assert.deepEqual(saved.failures, [])
+})
+
+test('critiques that return after a cancel are not counted, and running ones are waited for', async t => {
+  const stop = new AbortController()
+  let ended = false
+  // Both critiques are under way when the cancel comes; this one still answers afterwards.
+  const first = mock('甲', { second: async prompt => { await new Promise(resolve => setTimeout(resolve, 20)); stop.abort(); return critique(prompt) } })
+  const slow: Mock = {
+    ...mock('乙'), prompts: [],
+    async ask(prompt, schema, signal) {
+      slow.prompts.push(prompt)
+      if (schema === PROPOSAL_SCHEMA) return proposal('乙')
+      // Still running when the cancel comes; its answer arrives late.
+      await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }))
+      await new Promise(resolve => setTimeout(resolve, 50))
+      ended = true
+      return critique(prompt)
+    },
+  }
+  const { discussion, saved, report } = await run(t, [first, slow], stop.signal)
+  assert.equal(ended, true, 'the discussion ends only after every ask settled')
+  assert.equal(first.prompts.length + slow.prompts.length, 4, 'both critiques were asked before the cancel')
+  assert.equal(discussion.status, 'cancelled')
+  assert.ok(saved.seats.every((seat: any) => seat.critique === undefined))
+  assert.match(report, /## 共识（0）/)
+  assert.equal(saved.seats[1].proposal.position, '乙 的结论')
+})
+
+test('identity clues are hidden from the others, and the record keeps the answer', async t => {
+  const outputDir = await mkdtemp(join(tmpdir(), 'bridge-discuss-test-'))
+  t.after(() => rm(outputDir, { recursive: true, force: true }))
+  const told = mock('mock-author-a', { first: () => ({ position: '作为 Claude，我认为可以', claims: [{ text: '第 3 行空指针', basis: '我是 mock-author-a，看过调用方' }], unknowns: [] }) })
+  const other = mock('mock-author-b')
+  const { directory } = await discuss({ question: '审阅 codex.ts 的改动', kind: 'review', participants: [told, other], outputDir })
+  const prompt = other.prompts[1]!
+  assert.ok(!/mock-author-a|Claude/i.test(prompt), prompt)
+  assert.match(prompt, /第 3 行空指针/)
+  // The material itself names codex: a mention of it is no clue.
+  assert.ok(!identityClues('codex.ts 第 3 行', ['codex'], '审阅 codex.ts 的改动').length)
+  assert.deepEqual(identityClues('我是 codex', ['codex'], '审阅 codex.ts 的改动'), ['我是 codex'])
+  assert.deepEqual(identityClues('strategy 没问题', ['agy'], ''), [])
+  const saved = JSON.parse(await readFile(join(directory, 'discussion.json'), 'utf8'))
+  assert.equal(saved.seats[0].proposal.claims[0].basis, '我是 mock-author-a，看过调用方')
+})
+
+test('prompts state the same hard limit the parser enforces, and defer to the question on counts', () => {
+  const limit = DISCUSSION_LIMITS.claims
+  const asked = proposalPrompt('最多两条主张：缓存是否值得？')
+  assert.ok(!/3 到 5|至少 ?[3三]/.test(asked), asked)
+  assert.match(asked, /问题对条数另有要求时按问题/)
+  for (const kind of ['question', 'review'] as const) assert.match(proposalPrompt('q', kind), new RegExp('不超过 ' + limit + ' 条'))
+  const claims = (n: number) => ({ position: 'p', claims: Array.from({ length: n }, (_, i) => ({ text: 't' + i, basis: 'b' })), unknowns: [] })
+  assert.equal(parseProposal(claims(limit)).claims.length, limit)
+  assert.equal(parseProposal(claims(1)).claims.length, 1)
+  assert.equal(parseProposal(claims(0), 'review').claims.length, 0, 'a review may find nothing')
+  for (const kind of ['question', 'review'] as const) assert.throws(() => parseProposal(claims(limit + 1), kind), ParticipantError)
+  // Old reviews written under the template's former limit of 8 still read.
+  assert.equal(parseProposal(claims(9), 'review').claims.length, 9)
 })
 
 test('refuses two participants of one client family', async t => {

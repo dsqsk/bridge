@@ -19,12 +19,16 @@ if (args[0] === '--version') {
   else if (scenario.login !== undefined) out(scenario.login)
   else out({
     codex: 'Logged in using ChatGPT',
-    claude: JSON.stringify({ loggedIn: true, authMethod: 'claude.ai', apiProvider: 'firstParty' }),
+    claude: JSON.stringify({ loggedIn: true, authMethod: 'claude.ai', apiProvider: 'firstParty', email: 'someone@example.invalid' }),
     antigravity: 'Signed in as someone (Google OAuth).',
   }[family])
 } else {
   const stdin = fs.readFileSync(0, 'utf8')
-  fs.appendFileSync(path.join(home, 'calls.jsonl'), JSON.stringify({
+  const calls = path.join(home, 'calls.jsonl')
+  // answers: one answer per call in order, e.g. the first round and then the critique.
+  const earlier = fs.existsSync(calls) ? fs.readFileSync(calls, 'utf8').split('\n').filter(Boolean).length : 0
+  if (scenario.answers) scenario.answer = scenario.answers[earlier]
+  fs.appendFileSync(calls, JSON.stringify({
     args, stdin, env: process.env, cwd: process.cwd(), files: fs.readdirSync(process.cwd()),
   }) + '\n')
   if (scenario.hang) setInterval(() => {}, 1000)

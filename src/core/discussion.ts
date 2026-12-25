@@ -30,7 +30,9 @@ export interface Participant {
   readonly family: string
   // Rejects with ParticipantError unless a question may be sent now. Must not call a model.
   check(signal: AbortSignal): Promise<void>
-  // Exactly one read-only call. Settles only after the underlying process has ended.
+  // Exactly one read-only call. Settles only after the underlying process has ended. Each
+  // ask follows its own successful check and goes to what that check verified; otherwise it
+  // rejects without sending anything.
   ask(prompt: string, schema: object, signal: AbortSignal): Promise<unknown>
 }
 
@@ -46,6 +48,8 @@ export class ParticipantError extends Error {
 // empty list of claims is then a valid answer, so nobody has to invent findings.
 export type Kind = 'question' | 'review'
 
+// claims is the hard limit parseProposal enforces, and the number both prompts state. Records
+// saved under it stay readable, so it must not go down.
 export const DISCUSSION_LIMITS = Object.freeze({ participants: 5, questionChars: 8000, reviewChars: 24_000, claims: 10, textChars: 4000 })
 
 // Every object lists all its properties as required: strict structured output needs that.
@@ -92,8 +96,9 @@ export function proposalPrompt(question: string, kind: Kind = 'question'): strin
     '',
     '按给定的 JSON 结构回答：',
     '- position：这份改动能否接受，几句话说清。',
-    '- claims：你发现的问题，按严重程度排序，最多 8 条。每条只写一个问题，text 写明位置和后果，',
-    '  basis 写触发条件或推理。只写值得作者修改的问题；没有就给空数组，不要凑数。',
+    '- claims：你发现的问题，按严重程度排序。每条只写一个问题，text 写明位置和后果，',
+    '  basis 写触发条件或推理。只写值得作者修改的问题；没有就给空数组，不要凑数，也不要把一个问题拆成几条。',
+    '  任务对条数另有要求时按任务。无论如何不超过 ' + DISCUSSION_LIMITS.claims + ' 条，超过则整份回答作废。',
     '- unknowns：只看这份材料无法判断的事。没有就给空数组。',
   ].join('\n')
   return [
@@ -105,7 +110,8 @@ export function proposalPrompt(question: string, kind: Kind = 'question'): strin
     '',
     '按给定的 JSON 结构回答：',
     '- position：你的结论，几句话说清。',
-    '- claims：支撑结论的 3 到 5 条关键主张。每条只讲一件可以被反驳的事，basis 写依据。',
+    '- claims：支撑结论的关键主张，至少 1 条。每条只讲一件可以被反驳的事，basis 写依据。',
+    '  写真正支撑结论的几条即可，不要凑数。问题对条数另有要求时按问题。无论如何不超过 ' + DISCUSSION_LIMITS.claims + ' 条，超过则整份回答作废。',
     '- unknowns：会改变你结论、但你目前不知道的事。没有就给空数组。',
   ].join('\n')
 }
@@ -113,6 +119,40 @@ export function proposalPrompt(question: string, kind: Kind = 'question'): strin
 export interface Named {
   readonly name: string
   readonly proposal: Proposal
+}
+
+// Text in an answer that may tell who wrote it. A given name (participant, client or vendor)
+// counts when the question never mentions it; one the question does mention counts only
+// right after a self-introduction such as "我是" or "as a". This is a screen, not a proof:
+// finding nothing does not show an answer is anonymous.
+export function identityClues(text: string, names: readonly string[], question: string): string[] {
+  const found = new Set<string>()
+  for (const name of new Set(names.map(item => item.trim()).filter(Boolean))) {
+    const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    // Latin names must stand alone, so 'agy' does not match inside 'strategy'.
+    const word = /^[\x20-\x7e]+$/.test(name) ? '(?<![A-Za-z0-9])' + escaped + '(?![A-Za-z0-9])' : escaped
+    const pattern = new RegExp(word, 'iu').test(question) ? SELF + '[^。.!！?？\\n]{0,12}?' + word : word
+    for (const match of text.matchAll(new RegExp(pattern, 'giu'))) found.add(match[0])
+  }
+  return [...found]
+}
+
+const SELF = "(?:我是|我叫|本人是|作为|(?<![A-Za-z])(?:i am|i'm|as an?|as the)\\s)\\s*"
+
+// The proposal as others get it in the second round: every identity clue replaced. The
+// record keeps the original answer.
+export function conceal(proposal: Proposal, names: readonly string[], question: string): Proposal {
+  const hide = (value: string) => {
+    let result = value
+    // Longest first, so a clue inside a longer one does not leave part of it behind.
+    for (const clue of identityClues(value, names, question).sort((a, b) => b.length - a.length)) result = result.split(clue).join('［已隐去］')
+    return result
+  }
+  return Object.freeze({
+    position: hide(proposal.position),
+    claims: Object.freeze(proposal.claims.map(claim => Object.freeze({ text: hide(claim.text), basis: hide(claim.basis) }))),
+    unknowns: Object.freeze(proposal.unknowns.map(hide)),
+  })
 }
 
 export function critiquePrompt(question: string, own: Named, others: readonly Named[]): string {

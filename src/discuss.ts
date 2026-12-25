@@ -2,9 +2,15 @@ import { randomUUID } from 'node:crypto'
 import { mkdir, rename, writeFile } from 'node:fs/promises'
 import { isAbsolute, join } from 'node:path'
 import {
-  CRITIQUE_SCHEMA, DISCUSSION_LIMITS, ParticipantError, PROPOSAL_SCHEMA, claimIds, critiquePrompt, label, outcomes,
+  CRITIQUE_SCHEMA, DISCUSSION_LIMITS, ParticipantError, PROPOSAL_SCHEMA, claimIds, conceal, critiquePrompt, label, outcomes,
   parseCritique, parseProposal, proposalPrompt, type Critique, type Kind, type Participant, type Proposal,
 } from './core/discussion.ts'
+
+// Client, model and vendor names that give away who answered, on top of the participants'
+// own ids and families. Lower case; matching ignores case.
+export const IDENTITY_TERMS: readonly string[] = Object.freeze([
+  'codex', 'openai', 'chatgpt', 'gpt', 'claude', 'anthropic', 'gemini', 'google', 'deepmind', 'antigravity', 'agy',
+])
 
 // Runs one discussion: every participant is asked at most twice, never again after a
 // failure. The record is saved after each answer, so quota already spent is not lost when
@@ -101,18 +107,27 @@ export async function discuss(options: DiscussOptions): Promise<{ discussion: Di
   if (ready.length < 2) return finish('failed')
 
   await round('propose', ready, async i => {
+    signal.throwIfAborted()
+    // First answers that arrive after a cancel are kept: they were asked for before it, and
+    // without a second round they make no consensus.
     seats[i]!.proposal = parseProposal(await participants[i]!.ask(proposalPrompt(question, kind), PROPOSAL_SCHEMA, signal), kind)
   })
   if (signal.aborted) return finish('cancelled')
+  // Others see each answer with identity clues hidden; the record keeps it as given.
+  const names = [...participants.flatMap(item => [item.id, item.family]), ...IDENTITY_TERMS]
   const speaking = seats.flatMap((seat, i) => seat.proposal ? [{ i, name: seat.name, proposal: seat.proposal }] : [])
   if (speaking.length < 2) return finish('failed')
 
   await round('critique', speaking.map(item => item.i), async i => {
     const own = speaking.find(item => item.i === i)!
-    const others = speaking.filter(item => item !== own)
+    const others = speaking.filter(item => item !== own).map(item => ({ ...item, proposal: conceal(item.proposal, names, question) }))
     // Again before spending more: quota or login may have changed during the first round.
     await participants[i]!.check(signal)
+    // A cancel during the checks sends no second question.
+    signal.throwIfAborted()
     const answer = await participants[i]!.ask(critiquePrompt(question, own, others), CRITIQUE_SCHEMA, signal)
+    // A critique that returns after a cancel is not counted, so no consensus rests on it.
+    signal.throwIfAborted()
     seats[i]!.critique = parseCritique(answer, others.flatMap(other => claimIds(other.name, other.proposal)))
   })
   if (signal.aborted) return finish('cancelled')
