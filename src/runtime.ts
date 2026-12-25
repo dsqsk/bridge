@@ -255,6 +255,12 @@ export class Runtime {
     const executors = register(options.executors, 'executor')
     const checkers = register(options.project?.checkers ?? [], 'checker', executors)
     const real = await realOf(workspace)
+    // Where the state really lies, links on the way and parts still to be made included (B15-14): nothing is made
+    // before this holds.
+    const realState = await realOf(state)
+    if (inside(real, realState) || inside(realState, real)) {
+      throw new Error('State directory and workspace must not contain each other')
+    }
     for (const { id, outside } of checkers.values()) {
       for (const path of outside ?? []) {
         if (inside(real, await realOf(absolute(path, 'Path of ' + id)))) throw new Error(`Checker ${id} must not keep ${path} in the workspace`)

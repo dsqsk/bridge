@@ -216,6 +216,7 @@ const ANSWERS: ReadonlySet<EntryKind> = new Set(['asked', 'submitted', 'reviewed
 export class Journal {
   readonly path: string
   readonly #entries: Entry[] = []
+  readonly #file: { readonly dev: number, readonly ino: number }
 
   constructor(dir: string, workspace: string) {
     const parent = lstatSync(dirname(dir))
@@ -231,13 +232,21 @@ export class Journal {
     const fd = openSync(this.path, constants.O_RDWR | constants.O_CREAT | constants.O_NOFOLLOW, 0o600)
     try {
       const stat = fstatSync(fd)
-      if (!stat.isFile()) throw new Error('交接记录不是普通文件，不读也不改：' + this.path)
-      owned(stat, this.path)
+      sole(stat, this.path)
+      this.#file = { dev: stat.dev, ino: stat.ino }
       const buffer = Buffer.alloc(stat.size)
-      const read = readSync(fd, buffer, 0, stat.size, 0)
-      const lines = buffer.subarray(0, read).toString('utf8').split('\n')
-      // The last part has no line end: torn, or empty.
-      for (const line of lines.slice(0, -1)) {
+      let read = 0
+      while (read < stat.size) {
+        const got = readSync(fd, buffer, read, stat.size - read, read)
+        if (got === 0) break
+        read += got
+      }
+      if (read !== stat.size) throw new Error('交接记录没有读全，不改写：' + this.path)
+      // By bytes (B15-13): everything up to the last line end is whole and kept byte for byte; what follows, if
+      // anything, was cut short by a crash.
+      const end = buffer.lastIndexOf(0x0a) + 1
+      const lines = end === 0 ? [] : buffer.subarray(0, end - 1).toString('utf8').split('\n')
+      for (const line of lines) {
         let entry: Entry
         try {
           entry = JSON.parse(line) as Entry
@@ -249,9 +258,8 @@ export class Journal {
       }
       // Only after every whole line was understood: a crash cut this one short, so it never was a record. Left in
       // place, the next entry would be joined to it.
-      const torn = lines.at(-1)!
-      if (torn !== '') {
-        ftruncateSync(fd, read - Buffer.byteLength(torn))
+      if (end < read) {
+        ftruncateSync(fd, end)
         fsyncSync(fd)
       }
     } finally {
@@ -265,7 +273,13 @@ export class Journal {
     const full: Entry = { format: FORMAT, seq: (this.#entries.at(-1)?.seq ?? 0) + 1, at: Date.now(), ...entry }
     const fd = openSync(this.path, constants.O_WRONLY | constants.O_APPEND | constants.O_NOFOLLOW)
     try {
-      writeSync(fd, JSON.stringify(full) + '\n')
+      // Still the file read at start, and still ours alone (B15-15).
+      const stat = fstatSync(fd)
+      sole(stat, this.path)
+      if (stat.dev !== this.#file.dev || stat.ino !== this.#file.ino) throw new Error('交接记录已被替换，不追加：' + this.path)
+      const bytes = Buffer.from(JSON.stringify(full) + '\n')
+      let written = 0
+      while (written < bytes.length) written += writeSync(fd, bytes, written, bytes.length - written)
       fsyncSync(fd)
     } finally {
       closeSync(fd)
@@ -1221,6 +1235,14 @@ function realOf(path: string): string {
     at = dirname(at)
   }
   return join(realpathSync(at), ...rest)
+}
+
+// The journal is a plain file of this user with no other name (B15-15): a hard link would make a truncation or an
+// append change a file somewhere else. Checked on the open handle, before it is read, cut or added to.
+function sole(stat: Stats, path: string): void {
+  if (!stat.isFile()) throw new Error('交接记录不是普通文件，不读也不改：' + path)
+  if (stat.nlink !== 1) throw new Error('交接记录有其他链接，不读也不改：' + path)
+  owned(stat, path)
 }
 
 // Not of this user: neither read nor changed.

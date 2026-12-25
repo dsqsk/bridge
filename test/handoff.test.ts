@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
-import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, linkSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { execFile } from 'node:child_process'
@@ -854,6 +854,104 @@ test('B15-12 what the author said, copied into a file of the candidate, does not
   write(clean.where, '// 导出退款\nexport const x = 1\n', 'src/export.ts')
   assert.equal(stepOf(await clean.a.submit(first.token, ['src/export.ts#L1 ' + note, 'src/export.ts'])), 'run_reported')
   assert.equal(work(await clean.b.pull()).role, 'reviewer')
+})
+
+// ---------- B15-13 to B15-15: the files of the hand-over ----------
+
+test('B15-13 a torn last line is cut by bytes: the whole lines stay byte for byte, also with a cut multi-byte character', async t => {
+  const where = dirs(t)
+  const bench = await open(t, where)
+  await create(bench)
+  work(await bench.a.pull())
+  await bench.close()
+  const path = join(where.stateDir, 'handoff', 'journal.jsonl')
+  const whole = readFileSync(path)
+  assert.equal(whole.at(-1), 0x0a)
+  // The last byte of 停 is missing: decoding first would have taken the line end before it as well.
+  appendFileSync(path, Buffer.from('{"step":"停').subarray(0, -1))
+  const reopened = await open(t, where)
+  assert.ok(readFileSync(path).equals(whole), 'only the torn part is cut')
+  const count = reopened.handoff.journal.entries.length
+  reopened.handoff.journal.add({ kind: 'step', goalId: 'g', step: 'idle' })
+  await reopened.close()
+  const third = await open(t, where)
+  assert.equal(third.handoff.journal.entries.length, count + 1, 'the entry added after the cut reads back')
+  assert.ok(readFileSync(path).subarray(0, whole.length).equals(whole))
+  await third.close()
+
+  // A file with no line end at all is one torn line, an empty one stays empty; both start.
+  for (const body of [Buffer.from('{"format":"' + FORMAT + '","se'), Buffer.alloc(0)]) {
+    const fresh = dirs(t)
+    mkdirSync(join(fresh.stateDir, 'handoff'), { recursive: true })
+    writeFileSync(join(fresh.stateDir, 'handoff', 'journal.jsonl'), body)
+    await (await openHandoff(config(fresh))).close()
+    assert.equal(readFileSync(join(fresh.stateDir, 'handoff', 'journal.jsonl')).length, 0)
+  }
+  // An unknown line before the torn one still stops the start, and nothing is cut.
+  const odd = dirs(t)
+  mkdirSync(join(odd.stateDir, 'handoff'), { recursive: true })
+  const strange = Buffer.concat([Buffer.from('not json\n'), Buffer.from('{"step":"停').subarray(0, -1)])
+  writeFileSync(join(odd.stateDir, 'handoff', 'journal.jsonl'), strange)
+  await assert.rejects(openHandoff(config(odd)), /无法解释/)
+  assert.ok(readFileSync(join(odd.stateDir, 'handoff', 'journal.jsonl')).equals(strange))
+})
+
+test('B15-14 a state that really lies in the workspace is refused before any engine file is made, for both entries', async t => {
+  for (const nested of [false, true]) {
+    const where = dirs(t)
+    // The state is a link to workspace/data, or lies below such a link and does not exist yet.
+    const target = join(where.workspace, 'data')
+    mkdirSync(target)
+    symlinkSync(target, join(where.base, 'linked'))
+    const stateDir = nested ? join(where.base, 'linked', 'deeper', 'state') : join(where.base, 'linked')
+    const base = config(where)
+    const bad = { ...base, runtime: { ...base.runtime, stateDir } }
+    await assert.rejects(openHandoff(bad), /must not contain each other/)
+    await assert.rejects(startHandoffHost(bad), /must not contain each other/)
+    assert.deepEqual(readdirSync(target), [], 'no manifests, no bridge.db, no journal in the workspace')
+  }
+  // A state reached through a link that leads outside the workspace still opens.
+  const fine = dirs(t)
+  mkdirSync(join(fine.base, 'real-state'))
+  symlinkSync(join(fine.base, 'real-state'), join(fine.base, 'state-link'))
+  const base = config(fine)
+  const good = { ...base, runtime: { ...base.runtime, stateDir: join(fine.base, 'state-link', 'state') } }
+  await (await openHandoff(good)).close()
+  const host = await startHandoffHost(good)
+  await host.close()
+  assert.ok(existsSync(join(fine.base, 'real-state', 'state', 'bridge.db')))
+})
+
+test('B15-15 a journal with another name is neither read, cut nor added to, for both entries', async t => {
+  const where = dirs(t)
+  const original = join(where.workspace, 'notes.txt')
+  writeFileSync(original, '模拟工作区既有文件')
+  mkdirSync(join(where.stateDir, 'handoff'), { recursive: true })
+  const path = join(where.stateDir, 'handoff', 'journal.jsonl')
+  linkSync(original, path)
+  await assert.rejects(openHandoff(config(where)), /其他链接/)
+  await assert.rejects(startHandoffHost(config(where)), /其他链接/)
+  assert.equal(readFileSync(original, 'utf8'), '模拟工作区既有文件', 'the file behind is unchanged')
+  // Once the extra name is gone, the same place opens.
+  rmSync(path)
+  const bench = await open(t, where)
+  await create(bench)
+
+  // A name added while the engine runs: the next entry is refused and the other file keeps what it had.
+  const outside = join(where.base, 'copy.jsonl')
+  const before = readFileSync(path)
+  linkSync(path, outside)
+  assert.throws(() => bench.handoff.journal.add({ kind: 'step', goalId: 'g', step: 'idle' }), /其他链接/)
+  assert.ok(readFileSync(outside).equals(before))
+  rmSync(outside)
+  // Replaced by another file under the same name: refused as well.
+  const moved = join(where.base, 'moved.jsonl')
+  linkSync(path, moved)
+  rmSync(path)
+  writeFileSync(path, before)
+  rmSync(moved)
+  assert.throws(() => bench.handoff.journal.add({ kind: 'step', goalId: 'g', step: 'idle' }), /被替换/)
+  assert.ok(readFileSync(path).equals(before))
 })
 
 // ---------- The entry for clients ----------
