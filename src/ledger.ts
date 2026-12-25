@@ -22,6 +22,8 @@ export interface RegisteredExecutor {
   readonly principal: string
   // Present for check adapters only: the checks it may perform.
   readonly checks?: readonly string[]
+  // Those among them that never read the workspace.
+  readonly detached?: readonly string[]
 }
 export interface Registry {
   readonly users: readonly string[]
@@ -276,10 +278,39 @@ export interface Brief {
   readonly hold?: Hold
 }
 
+// What decides whether a goal can be handed over, as far as the ledger knows. All of one moment.
+export interface Examination {
+  readonly goal: Goal
+  readonly gaps: readonly Gap[]
+  readonly hold?: Hold
+  // Work that has not begun or not ended, results that wait, and runs whose end nobody has confirmed.
+  readonly unfinished: readonly string[]
+  readonly pending: readonly number[]
+  readonly unresolved: readonly number[]
+  // The last review of the present candidate that counts, and why it does not carry a delivery.
+  readonly review?: { readonly runId: number, readonly verdict?: 'pass' | 'revise' | 'dispute', readonly faults: readonly ReviewFault[] }
+  readonly evidence: readonly Proof[]
+  // Criteria that are not required and not met.
+  readonly optional: readonly ShownText[]
+}
+export type ReviewFault = 'outdated' | 'decision_added' | 'blocked' | 'not_independent' | 'lineage_unknown'
+// What one run contributes to one question.
+export interface Proof {
+  readonly question: QuestionRef
+  // Whether the delivery rests on this question.
+  readonly needed: boolean
+  readonly currentMeasurement: boolean
+  readonly run: Run
+  readonly purpose: Purpose
+  readonly definition: Definition
+  readonly definitionDigest: string
+  readonly cited: readonly { readonly seq: number, readonly check: string, readonly result: 'pass' | 'fail' }[]
+}
+
 // ---------- Results and records ----------
 
 export type ProposalReason = 'invalid_proposal' | 'executor_unregistered' | 'not_an_adapter' | 'check_not_registered'
-  | 'check_not_required' | 'checks_incomplete' | 'not_an_acceptance_question' | 'candidate_required' | 'snapshot_mismatch'
+  | 'check_not_required' | 'check_needs_workspace' | 'checks_incomplete' | 'not_an_acceptance_question' | 'candidate_required' | 'snapshot_mismatch'
   | 'stale_version' | 'ticket_unknown' | 'ticket_cancelled' | 'covered' | 'duplicate_work' | 'report_unknown'
   | 'permit_required' | 'paused' | 'stopped' | 'retry_required' | 'retry_unknown' | 'retry_not_allowed' | 'retry_mismatch'
   | 'already_retried' | BranchReason
@@ -541,6 +572,7 @@ export class Ledger {
     // The goal rules recognise users by this prefix, so nothing else may carry it.
     if (executors.some(item => isUser(item.id) || isUser(item.principal))) throw new Error('An executor must not look like a user')
     if (new Set(executors.map(item => item.id)).size !== executors.length) throw new Error('Duplicate executor')
+    if (executors.some(({ checks, detached }) => !(detached ?? []).every(name => checks?.includes(name)))) throw new Error('Detached check is not registered')
     this.#database = database
     this.#options = options
     this.#now = options.now ?? Date.now
@@ -841,6 +873,10 @@ export class Ledger {
           e: 'snapshot_observed', kind: 'combined_final',
           candidate: { observation: observation + 1, snapshotId, measurementDigest: digestOf(command.measurement) },
         })
+        // Looked up again each time: reopening one also gives those that rest on it a new version.
+        const stale = () => draft.goal.state.questions.find(({ lifecycle, evidence }) =>
+          lifecycle === 'active' && evidence.some(item => item.measurementDigest !== digestOf(command.measurement)))
+        for (let question = stale(); question; question = stale()) this.#feedEvent(draft, { e: 'reopen', target: ref(question.ref), byUser: principal })
         this.#decide(draft, 'measurement', command.measurement)
         break
       }
@@ -899,19 +935,21 @@ export class Ledger {
   // ---------- Whether work and results still count ----------
 
   // The one place that decides whether an intent, or the result of its run, can be used now.
-  #qualify({ status, state }: Goal, intent: Intent): Verdict {
+  #qualify({ status, state, measurement }: Goal, intent: Intent): Verdict {
     if (status === 'cancelled') return { v: 'void', reason: 'goal_cancelled' }
     const ticket = intent.ticketId === undefined ? undefined : this.#ticketState(intent.ticketId)
     if (ticket === 'cancelled') return { v: 'void', reason: 'ticket_cancelled' }
     const check = startCheck(state, intent.work)
     if (check.r === 'stale_intent') return { v: 'void', reason: check.reasons.join(',') }
+    if (isCheck(intent) && digestOf(intent.definition.measurement) !== digestOf(measurement)) return { v: 'void', reason: 'measurement_changed' }
     const { permit } = intent.context
     if (permit !== undefined && chosen(state, permit) !== 'retry') return { v: 'void', reason: 'permit_revoked' }
     if (intent.context.decided && intent.status === 'open' && !namesEveryChoice(state, intent.work.requires)) return { v: 'void', reason: 'decision_added' }
     const held = holdOn(state, intent.purpose)
     if (held) return { v: 'wait', ...held }
     if (ticket === 'needs_human') return { v: 'wait', reason: 'ticket_paused', questions: [] }
-    if (check.r === 'blocked') return { v: 'wait', reason: 'blocked', questions: check.blockers.map(item => ref(item.question)) }
+    const blockers = check.r === 'blocked' ? check.blockers.filter(item => item.targeted || intent.purpose !== 'check' || forbids(state, item.question, intent.work.root)) : []
+    if (blockers.length > 0) return { v: 'wait', reason: 'blocked', questions: blockers.map(item => ref(item.question)) }
     return { v: 'ok' }
   }
 
@@ -1441,6 +1479,67 @@ export class Ledger {
     })
   }
 
+  // The limits that the user set for the present authorization, in the words of the decision.
+  terms(goalId: string): string | undefined {
+    const row = this.#one(`SELECT kind, body FROM decisions WHERE goal_id = ? AND kind IN ('create', 'authority') ORDER BY rowid DESC LIMIT 1`, goalId)
+    if (!row) throw new Error('Unknown goal ' + goalId)
+    const body = parse<AuthorityInput | { readonly authority: AuthorityInput }>(row['body'])
+    return 'authority' in body ? body.authority.terms : body.terms
+  }
+
+  // Only reads. Whether files and materials are what the records say is for the engine to find out.
+  examine(goalId: string): Examination | undefined {
+    return this.#database.tx((): Examination | undefined => {
+      const goal = this.goal(goalId)
+      if (!goal) return undefined
+      const { state } = goal
+      const { intents, runs, active } = this.#queue(goal)
+      const questions = state.questions.filter(item => item.lifecycle === 'active')
+      const held = holdOn(state)
+      const { run: last, intent: review } = lastReview(intents, runs, state.candidate.snapshotId) ?? {}
+      // Whatever has to be settled before work begins has to be settled before its result is handed over.
+      const basis = closureOf(state, [...questions.filter(({ origin }) => (origin.from === 'criterion'
+        ? state.criteria.some(item => item.criterionId === origin.criterionId && item.required)
+        : origin.spec.impact === 'delivery' || (origin.spec.impact === 'start' && origin.spec.scope === 'goal'))).map(item => item.ref),
+      ...(review ? [review.work.root, ...review.work.requires] : [])])
+      return {
+        goal, gaps: deliveryGaps(state),
+        ...(held === undefined ? {} : { hold: { reason: held.reason, questions: held.questions.map(item => this.#shown(goal, item.questionId)!) } }),
+        unfinished: intents.filter(item => item.status === 'open' || item.status === 'claimed').map(item => item.id),
+        pending: runs.filter(item => item.applied === 'pending').map(item => item.id),
+        unresolved: active.filter(item => item.goalId === goalId).map(item => item.id),
+        ...(last === undefined ? {} : { review: {
+          runId: last.id, ...(last.report?.verdict === undefined ? {} : { verdict: last.report.verdict }), faults: this.#reviewFaults(goal, review!, last),
+        } }),
+        evidence: questions.flatMap(question => [...new Set(question.evidence.map(item => runOf(item.ref)))].map((runId): Proof => {
+          const run = runs.find(item => item.id === runId)!
+          const { purpose, definition } = intents.find(item => item.id === run.intentId)!
+          const cited = question.evidence.filter(item => runOf(item.ref) === runId)
+          return {
+            question: ref(question.ref), needed: basis.has(question.ref.questionId), run, purpose, definition, definitionDigest: digestOf(definition),
+            currentMeasurement: cited.every(item => item.measurementDigest === digestOf(goal.measurement)),
+            cited: cited.map(({ ref: name, check, result }) => ({ seq: Number(/#(\d+)@/.exec(name)![1]), check, result })),
+          }
+        })),
+        optional: questions.filter(({ origin }) => origin.from === 'criterion' && !state.criteria.some(item => item.criterionId === origin.criterionId && item.required))
+          .map(item => this.#shown(goal, item.ref.questionId)!).filter(item => item.status !== 'pass'),
+      }
+    })
+  }
+
+  // The review was right when it was made. Its basis, and who made the candidate, are judged again.
+  #reviewFaults({ id, state }: Goal, { work, definition }: Intent, run: Run): ReviewFault[] {
+    const check = startCheck(state, work)
+    const { principals, complete } = this.#lineage(id, definition.candidate!)
+    const now = this.#executors.get(run.executor)?.principal
+    return [
+      ...(check.r === 'stale_intent' ? ['outdated' as const] : check.r === 'blocked' ? ['blocked' as const] : []),
+      ...(namesEveryChoice(state, work.requires) ? [] : ['decision_added' as const]),
+      ...(principals.has(run.principal) || (now !== undefined && principals.has(now)) ? ['not_independent' as const] : []),
+      ...(complete ? [] : ['lineage_unknown' as const]),
+    ]
+  }
+
   // ---------- Next work ----------
 
   // Asks for proposals and registers those that hold. Without any, records what the goal waits for.
@@ -1509,10 +1608,11 @@ export class Ledger {
     const common = { root: ref(root), candidate, policyVersion: goal.policyVersion }
     const evidence = relevantEvidence(state, [root, ...requires])
     // What this work is: no wording, time or executor. Checks do not depend on branch or seat either.
-    const identity = digestOf(checks !== undefined ? { ...common, checks, measurement: goal.measurement } : {
+    const plain = digestOf(checks !== undefined ? { ...common, checks, measurement: goal.measurement } : {
       ...common, goalRevision: state.goal.goalRevision, requires: sortRefs(requires), branch: proposal.branch.id, purpose, mode: mode ?? null,
       seat: proposal.seat ?? null, operation: proposal.operation, produces: proposal.produces ?? null, materials, reports, evidence,
     })
+    const identity = purpose === 'review' ? renewed(draft, plain) : plain
     const again = repeated(draft, question, identity, checks, retryOf)
     if (again !== undefined) return again
 
@@ -1924,7 +2024,36 @@ function checkFault(state: GoalState, question: Question, proposal: Proposal, ex
   // Facts and hypotheses are proven by one complete set of results.
   if (origin.from === 'registered' && checks.length !== expected.length) return 'checks_incomplete'
   if (!checks.every(name => executor.checks!.includes(name))) return 'check_not_registered'
+  // Work without access waits for nobody, so a check that reads files may not claim to be that.
+  if (proposal.access === 'none' && !checks.every(name => executor.detached?.includes(name))) return 'check_needs_workspace'
   return usesSnapshot(question) && state.candidate.snapshotId === null ? 'candidate_required' : undefined
+}
+
+// The last review of this candidate whose result counts. Older ones never stand in for it.
+function lastReview(intents: readonly Intent[], runs: readonly Run[], candidate: string | null): { readonly run: Run, readonly intent: Intent } | undefined {
+  const done = runs.flatMap(run => {
+    const intent = intents.find(item => item.id === run.intentId)!
+    return intent.purpose === 'review' && intent.definition.candidate === candidate && run.applied === 'none' && !run.retracted ? [{ run, intent }] : []
+  })
+  return done.at(-1)
+}
+
+// Checks do not wait for facts and choices that must be settled before work begins: facts would wait for each
+// other, and a choice for the fact it rests on. A permission for the whole goal holds them back as well,
+// unless that question itself rests on what is being checked.
+function forbids(state: GoalState, question: QuestionRef, root: QuestionRef): boolean {
+  const { origin } = find(state, question.questionId)!
+  return origin.from === 'registered' && origin.spec.kind === 'authorization' && !closureOf(state, [question]).has(root.questionId)
+}
+
+// Once the basis of the last review is gone, such as the permissions of that time or a choice that was withdrawn,
+// the candidate may be reviewed again. That is other work than the reviews before it, which still count as made.
+function renewed(draft: Draft, identity: string): string {
+  const { state } = draft.goal
+  const last = lastReview(draft.intents, draft.runs, state.candidate.snapshotId)
+  if (!last || startCheck(state, last.intent.work).r !== 'stale_intent') return identity
+  const old = draft.intents.find(item => item.context.identity === identity && item.status === 'done' && standing(draft, item) === 'counts')
+  return old ? renewed(draft, digestOf({ identity, renews: old.id })) : identity
 }
 
 // Whether this work was done before, and if so, whether it may be done again.
@@ -1959,6 +2088,11 @@ function standing(draft: Draft, intent: Intent): 'counts' | 'failed' | 'gone' {
   if (intent.status !== 'done') return 'counts'
   const run = draft.runs.find(item => item.intentId === intent.id)!
   return run.status === 'failed' || run.applied === 'rejected' || run.retracted ? 'failed' : 'counts'
+}
+
+// The run that a citation names.
+function runOf(citation: string): number {
+  return Number(/^run:(\d+)#/.exec(citation)![1])
 }
 
 function askId(runId: number, number: number | ''): string {

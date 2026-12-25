@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { link, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises'
-import { isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { link, mkdir, readdir, readFile, readlink, realpath, rm, writeFile } from 'node:fs/promises'
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { createManifest, sealManifest, verifyManifest, type Issue, type Manifest, type Verification } from './artifacts.ts'
 import { Unconfirmed, type Executor, type Work } from './core/executor.ts'
 import {
@@ -9,14 +9,16 @@ import {
 } from './core/review.ts'
 import { dispatch, perform } from './dispatch.ts'
 import {
-  Ledger, type AppliedState, type Brief, type CheckRecord, type Claim, type Command, type CommandResult, type Outcome, type Ready,
-  type Run, type RunReason, type RunReport, type RunResult, type Stop, type View, type WaitReason,
+  Ledger, type AppliedState, type Brief, type CheckRecord, type Claim, type Command, type CommandResult, type Definition, type Outcome, type Proof, type Purpose,
+  type Ready, type Run, type RunReason, type RunReport, type RunResult, type Stop, type View, type WaitReason,
 } from './ledger.ts'
 import { completeRunBasis, EngineLock, type RunBasis, type TakeOver } from './lock.ts'
 import type { Policy } from './policy.ts'
+import { assess, unready, type Audit, type Readiness } from './readiness.ts'
 import {
   openDatabase, Store, type Assignment, type Database, type OccupantDetails, type ReconcileResult, type ResumeResult, type Stored,
 } from './store.ts'
+import { termsFault, type Inputs } from './terms.ts'
 
 // The single local engine: it claims one stored assignment at a time, runs it through
 // the dispatcher, binds authored work to a snapshot manifest it computes itself, checks
@@ -60,8 +62,34 @@ export interface RuntimeOptions {
 export interface Checker {
   readonly id: string
   readonly checks: readonly string[]
-  run(claim: Claim, workspace: string, signal: AbortSignal): Promise<CheckRecord>
+  // Those among them that never read the workspace. They do not wait for it and get an empty path.
+  readonly detached?: readonly string[]
+  // Absolute paths it reads or writes on its own account. None may lie in the workspace, where the author could
+  // change them. The engine makes sure of that when it starts.
+  readonly outside?: readonly string[]
+  // What the claimed checks are going to read. Without it, nothing may be read once the user has set terms.
+  inputs?(claim: Claim): Inputs
+  // With the files of the input snapshot, unless the work has no access to the workspace.
+  run(claim: Claim, workspace: string, signal: AbortSignal, manifest?: Manifest): Promise<CheckRecord | Inconclusive>
+  // Looks again at what a run left behind. Without it, its results cannot carry a delivery.
+  audit?(subject: AuditSubject): Promise<Audit>
 }
+// Nothing can be said, neither pass nor fail. The user is shown why, in these words.
+export interface Inconclusive {
+  readonly blocked: string
+  readonly cause: 'permission' | 'invalid'
+}
+// What the ledger holds about a run, for comparison with its materials.
+export interface AuditSubject {
+  readonly runId: number
+  readonly purpose: Purpose
+  readonly definition: Definition
+  readonly definitionDigest: string
+  readonly inputSnapshot: string
+  readonly record: CheckRecord
+  readonly cited: Proof['cited']
+}
+export type { Audit }
 export interface ProjectOptions {
   readonly users: readonly string[]
   // Who really does the work, for every executor and checker. Aliases of one model share a principal.
@@ -178,6 +206,8 @@ export class Runtime {
   readonly #running = new Map<string, AbortController>()
   // Tail of the step queue: the next step starts only after this one has settled.
   #queue: Promise<unknown> = Promise.resolve()
+  // Steps and judgements that are queued or under way.
+  #busy = 0
   #goalsFirst = false
   // The round the engine runs by itself, and whether something has happened since it last looked.
   #round: Promise<void> | undefined
@@ -211,6 +241,12 @@ export class Runtime {
     if (!options.allow.length) throw new Error('Empty authorization')
     const executors = register(options.executors, 'executor')
     const checkers = register(options.project?.checkers ?? [], 'checker', executors)
+    const real = await realOf(workspace)
+    for (const { id, outside } of checkers.values()) {
+      for (const path of outside ?? []) {
+        if (inside(real, await realOf(absolute(path, 'Path of ' + id)))) throw new Error(`Checker ${id} must not keep ${path} in the workspace`)
+      }
+    }
     await mkdir(join(state, 'manifests'), { recursive: true })
 
     const lock = EngineLock.acquire(state, workspace, options.takeOver)
@@ -343,7 +379,12 @@ export class Runtime {
   // when there is none. Concurrent calls queue up behind each other.
   step(): Promise<Step> {
     this.#open()
-    const next = this.#queue.then(() => this.#step())
+    return this.#enqueue(() => this.#step())
+  }
+
+  #enqueue<T>(body: () => Promise<T>): Promise<T> {
+    this.#busy++
+    const next = this.#queue.then(body).finally(() => { this.#busy-- })
     this.#queue = next.catch(() => undefined)
     return next
   }
@@ -419,6 +460,50 @@ export class Runtime {
     return this.#verify(stored.ticket.artifact.snapshot)
   }
 
+  // Whether the goal can be handed over, and everything that is missing. Only reads. It takes the place of
+  // a step, so that the engine starts nothing meanwhile, and does not wait for one that is under way.
+  // Holds for the moment it was judged: ask again before the delivery.
+  async verifyGoal(goalId: string): Promise<Readiness> {
+    const ledger = this.#project()
+    const examination = ledger.examine(goalId)
+    if (!examination) throw new Error('Unknown goal ' + goalId)
+    return this.#busy > 0 ? unready(examination, 'engine_busy') : this.#enqueue(() => this.#judge(ledger, goalId))
+  }
+
+  async #judge(ledger: Ledger, goalId: string): Promise<Readiness> {
+    for (let attempt = 0; ; attempt++) {
+      this.#open()
+      const examination = ledger.examine(goalId)!
+      const writers = () => this.#store.unended().filter(item => item.access === 'write').map(item => item.id)
+      const before = writers()
+      const audits = []
+      for (const proof of examination.evidence) audits.push(await this.#audit(proof))
+      const { snapshotId } = examination.goal.state.candidate
+      const workspace = snapshotId === null ? [] : await this.#differences(snapshotId)
+      // From here on nothing is awaited. Commands of users do not queue, so they may have come in between.
+      this.#open()
+      // A lost writer that a user confirmed as ended meanwhile may have written after the files were compared.
+      const writing = writers()
+      if (ledger.goal(goalId)!.version === examination.goal.version && before.every(id => writing.includes(id))) {
+        const queuedWrites = this.#store.unfinishedWrites().filter(id => !writing.includes(id))
+        return assess(examination, { audits, workspace, writing, queuedWrites })
+      }
+      if (attempt === 2) return unready(ledger.examine(goalId)!, 'state_changing')
+    }
+  }
+
+  async #audit({ run, purpose, definition, definitionDigest, cited }: Proof): Promise<Audit | undefined> {
+    const checker = this.#fields.checkers.get(run.executor)
+    const record = run.report?.record
+    if (!checker?.audit || !record) return undefined
+    try {
+      const { faults, notes } = await checker.audit({ runId: run.id, purpose, definition, definitionDigest, inputSnapshot: run.inputSnapshot, record, cited })
+      return { faults: [...faults], notes: [...notes] }
+    } catch {
+      return { faults: ['复核时出错'], notes: [] }
+    }
+  }
+
   // What goals wait for, which runs a user has to confirm, and where the workspace is not what work
   // expects. Reads files, so that it shows the workspace as it is now.
   async brief(goalId?: string): Promise<EngineBrief> {
@@ -433,7 +518,7 @@ export class Runtime {
       const ready = ledger!.ready().filter(item => item.goalId === id)
       const reasons = new Map<string, EngineWait>()
       for (const item of ready) {
-        const reason = !this.#supports(item) ? 'unsupported' : (await this.#differences(item.inputSnapshot)).length > 0 ? 'workspace_changed' : undefined
+        const reason = !this.#supports(item) ? 'unsupported' : await this.#misses(item) ? 'workspace_changed' : undefined
         if (reason === 'workspace_changed') expects(item.inputSnapshot, item.intentId)
         if (reason) reasons.set(item.intentId, { intentId: item.intentId, reason, until: reason === 'unsupported' ? UNTIL_SUPPORTED : UNTIL_RESTORED })
       }
@@ -593,7 +678,7 @@ export class Runtime {
     if (!ledger) return undefined
     ledger.settle().forEach(outcome => this.#signal(outcome))
     for (const item of ledger.ready()) {
-      if (!this.#supports(item) || (await this.#differences(item.inputSnapshot)).length > 0) continue
+      if (!this.#supports(item) || await this.#misses(item)) continue
       this.#open()
       // Judged again as a whole: the user may have changed something while the files were read.
       const claim = ledger.claim(this.#owner, item.executor, item.intentId)
@@ -602,10 +687,17 @@ export class Runtime {
     return undefined
   }
 
-  // Writing a candidate, reviewing it independently, and checks. All of them use the workspace itself.
+  // Whether the workspace is not the one this work starts from. Work without access does not care.
+  async #misses({ access, inputSnapshot }: Ready): Promise<boolean> {
+    return access !== 'none' && (await this.#differences(inputSnapshot)).length > 0
+  }
+
+  // Writing a candidate, reviewing it independently, and checks. All of them use the workspace itself,
+  // except for checks that the ledger let in without access.
   #supports({ purpose, access, executor }: Ready): boolean {
     if (purpose === 'work') return access === 'write' && this.#executors.has(executor)
-    return access === 'read' && (purpose === 'review' ? this.#executors : this.#fields.checkers).has(executor)
+    if (purpose === 'review') return access === 'read' && this.#executors.has(executor)
+    return access !== 'write' && this.#fields.checkers.has(executor)
   }
 
   async #runClaim(ledger: Ledger, claim: Claim): Promise<Step> {
@@ -616,9 +708,12 @@ export class Runtime {
     try {
       let result: RunResult
       try {
+        const terms = this.#permitted(ledger, claim)
         const report = await this.#execute(ledger, claim, controller.signal)
         // An engine stopped mid-run leaves the claim for recovery on the next start.
         this.#open()
+        // Nothing is awaited between this and the report, so no command can change the terms in between.
+        if (this.#permitted(ledger, claim) !== terms) throw new Blocked('授权条款在检查期间改变', { cause: 'permission' })
         result = ledger.report(runId, report)
       } catch (error) {
         this.#open()
@@ -640,18 +735,34 @@ export class Runtime {
     }
   }
 
+  // The terms a check runs under. Throws if they do not allow what it is going to read.
+  #permitted(ledger: Ledger, claim: Claim): string | undefined {
+    if (claim.purpose !== 'check' && claim.purpose !== 'acceptance') return undefined
+    const terms = ledger.terms(claim.goalId)
+    const fault = terms === undefined ? undefined : termsFault(terms, this.#fields.checkers.get(claim.executor)!.inputs?.(claim), Date.now())
+    if (fault !== undefined) throw new Blocked(fault, { cause: 'permission' })
+    return terms
+  }
+
   // Runs the work and returns what may be reported. Throws whenever there is nothing usable.
   async #execute(ledger: Ledger, claim: Claim, signal: AbortSignal): Promise<RunReport> {
-    const start = await this.#load(claim.inputSnapshot)
     if (claim.purpose === 'check' || claim.purpose === 'acceptance') {
       const checker = this.#fields.checkers.get(claim.executor)!
-      const record = await guarded(() => checker.run(claim, this.#workspace, signal))
+      const reads = claim.access !== 'none'
+      const manifest = reads ? await this.#load(claim.inputSnapshot) : undefined
+      const record = await guarded(() => checker.run(claim, reads ? this.#workspace : '', signal, manifest))
       signal.throwIfAborted()
       if (typeof record !== 'object' || record === null) throw new Error('Invalid result')
-      if ((await this.#differences(claim.inputSnapshot)).length > 0) throw new Error('snapshot changed during the check')
+      if ('blocked' in record) {
+        const { blocked, cause } = record
+        if (typeof blocked !== 'string' || !blocked.trim() || (cause !== 'permission' && cause !== 'invalid')) throw new Error('Invalid result')
+        throw new Blocked(blocked, { cause })
+      }
+      if (reads && (await this.#differences(claim.inputSnapshot)).length > 0) throw new Error('snapshot changed during the check')
       return { record }
     }
 
+    const start = await this.#load(claim.inputSnapshot)
     const work = this.#workFor(ledger, claim)
     const result = await perform(guard(this.#executors.get(claim.executor)!), work, signal)
     if (result.kind === 'blocked') {
@@ -875,7 +986,7 @@ function openLedger(database: Database, workspace: string, project: ProjectOptio
     registry: {
       users, executors: [
         ...executors.map(id => ({ id, principal: principalOf(id) })),
-        ...[...checkers.values()].map(({ id, checks }) => ({ id, principal: principalOf(id), checks })),
+        ...[...checkers.values()].map(({ id, checks, detached }) => ({ id, principal: principalOf(id), checks, ...(detached === undefined ? {} : { detached }) })),
       ],
     },
     next: view => {
@@ -998,6 +1109,18 @@ function unchanged(previous: Manifest, next: Manifest) {
 function absolute(path: string, label: string) {
   if (typeof path !== 'string' || !path.trim() || !isAbsolute(path)) throw new Error(label + ' must be an absolute path')
   return resolve(path)
+}
+
+// Where this path really lies, without links. What does not exist yet lies where its parent does.
+async function realOf(path: string): Promise<string> {
+  try {
+    return await realpath(path)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT' || dirname(path) === path) throw error
+    // A link to what does not exist yet. Links in a circle have failed above with another error.
+    const target = await readlink(path).catch(() => undefined)
+    return target === undefined ? join(await realOf(dirname(path)), basename(path)) : realOf(resolve(dirname(path), target))
+  }
 }
 
 function inside(parent: string, child: string) {

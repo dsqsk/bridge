@@ -1,4 +1,4 @@
-import { questionStatus, type Question, type QuestionRef } from './core/goal.ts'
+import { questionStatus, startCheck, type Question, type QuestionRef } from './core/goal.ts'
 import { DISPUTED, type Ask, type Ended, type Intent, type Proposal, type Run, type View } from './ledger.ts'
 
 // The first policy: one author, one reviewer and some checkers per goal. Pure functions; they only
@@ -11,7 +11,7 @@ export interface Policy {
 export interface Seats {
   readonly author: string
   readonly reviewer: string
-  readonly checkers: readonly { readonly id: string, readonly checks: readonly string[] }[]
+  readonly checkers: readonly { readonly id: string, readonly checks: readonly string[], readonly detached?: readonly string[] }[]
 }
 
 export function createPolicy(seats: Seats): Policy {
@@ -25,8 +25,10 @@ const FAILURES = {
   permission: ['执行者缺少权限。这里的回答不会增加权限。处理好之后要再试吗？', '已处理，再试一次'],
 } as const
 
-function ask({ run, verdict }: Ended): readonly Ask[] {
+function ask({ run, intent, verdict }: Ended): readonly Ask[] {
   if (verdict === 'dispute') return [DISPUTED]
+  const unclear = intent.purpose === 'check' || intent.purpose === 'acceptance' ? inconclusive(run) : undefined
+  if (unclear) return [unclear]
   const { cause, asks } = run.stop ?? { cause: 'invalid' }
   if (cause === 'tradeoff' && asks) {
     // The prefix keeps the executor from offering an option that means stop or retry to the engine.
@@ -37,6 +39,24 @@ function ask({ run, verdict }: Ended): readonly Ask[] {
   }
   const [text, retry] = FAILURES[cause === 'tradeoff' ? 'error' : cause]
   return [{ text, options: { retry, stop: '停止' } }]
+}
+
+// Checkers are trusted programs, so the user sees in their words what is missing.
+function inconclusive({ applied, reason, report, stop }: Run): Ask | undefined {
+  const [, said] = /^blocked: (.+)$/.exec(reason ?? '') ?? []
+  if (said && stop?.cause === 'permission') {
+    return { text: `检查没有获准读取需要的内容：${said}。这里的回答不会增加权限。处理好之后再查一次吗？`, options: { retry: '已处理，再查一次', stop: '停止' } }
+  }
+  if (said) return { text: `检查得不出结论：${said}。处理好之后再查一次吗？`, options: { retry: '已补齐，再查一次', stop: '停止' } }
+  if (applied !== 'rejected' || reason !== 'unresolved_conflict' || !report?.record) return undefined
+  const { observations } = report.record
+  const mixed = [...new Set(observations.map(item => item.check))].flatMap(check => {
+    const own = observations.filter(item => item.check === check)
+    const failed = own.filter(item => item.result === 'fail')
+    return failed.length > 0 && failed.length < own.length ? [`${check} 有 ${own.length - failed.length} 条通过、${failed.length} 条不通过，记录：${failed[0]!.material}`] : []
+  })
+  return mixed.length === 0 ? undefined
+    : { text: `检查结果不一致：${mixed.join('；')}。处理好之后再查一次吗？`, options: { retry: '已处理，再查一次', stop: '停止' } }
 }
 
 function next(seats: Seats, view: View): readonly Proposal[] {
@@ -66,6 +86,9 @@ function next(seats: Seats, view: View): readonly Proposal[] {
   // work: with that answer the same work would look like new work and be registered next to the retry.
   const requires = active.filter(item => item.origin.from === 'registered' && item.origin.spec.kind === 'tradeoff'
     && !(item.ref.questionId.startsWith('ask:') ? [undefined, 'retry', 'stop'] : [undefined]).includes(optionOf(item))).map(item => item.ref)
+  // Checks that read no files do not wait for the workspace.
+  const accessOf = (checker: Seats['checkers'][number] | undefined, checks: readonly string[]) =>
+    (checks.every(name => checker?.detached?.includes(name)) ? 'none' : 'read')
   const checkerFor = (checks: readonly string[]) => seats.checkers.find(item => checks.every(name => item.checks.includes(name)))
 
   const retries = runs.flatMap((run): Proposal[] => {
@@ -77,7 +100,10 @@ function next(seats: Seats, view: View): readonly Proposal[] {
     // stays the same check whatever was decided, so only a retry can repeat it.
     const checking = intent.purpose === 'check' || intent.purpose === 'acceptance'
     const decided = checking || requires.every(item => intent.work.requires.some(other => other.questionId === item.questionId && other.version === item.version))
-    return permit && !repeated && decided && isCurrent(intent.work.root) ? [repeat(intent, run, permit.ref, branch(intent.work.root), checking ? requires : intent.work.requires)] : []
+    return permit && !repeated && decided && isCurrent(intent.work.root) ? [{
+      ...repeat(intent, run, permit.ref, branch(intent.work.root), checking ? requires : intent.work.requires),
+      ...(checking ? { access: accessOf(seats.checkers.find(item => item.id === intent.executor), intent.definition.checks!) } : {}),
+    }] : []
   })
 
   // Facts come first and do not wait for other work, because other work may be waiting for them.
@@ -89,7 +115,7 @@ function next(seats: Seats, view: View): readonly Proposal[] {
     const tried = intents.some(({ work: { root }, ...item }) => !isGone(item) && root.questionId === ref.questionId && root.version === ref.version)
     const checker = checkerFor(origin.spec.expectedChecks)
     if (tried || !checker) continue
-    return [{ purpose: 'check', executor: checker.id, access: 'read', root: ref, branch: branch(ref), checks: origin.spec.expectedChecks, requires,
+    return [{ purpose: 'check', executor: checker.id, access: accessOf(checker, origin.spec.expectedChecks), root: ref, branch: branch(ref), checks: origin.spec.expectedChecks, requires,
       decided: true }]
   }
   if (intents.some(item => item.status === 'open' || item.status === 'claimed') || runs.some(item => item.applied === 'pending')) return []
@@ -119,7 +145,7 @@ function next(seats: Seats, view: View): readonly Proposal[] {
     const checker = missing.length > 0 ? checkerFor(missing) : undefined
     if (checker) {
       return [...retries, {
-        purpose: 'acceptance', executor: checker.id, access: 'read', root: question.ref, branch: branch(question.ref), checks: missing, requires,
+        purpose: 'acceptance', executor: checker.id, access: accessOf(checker, missing), root: question.ref, branch: branch(question.ref), checks: missing, requires,
         decided: true,
       }]
     }
@@ -130,8 +156,17 @@ function next(seats: Seats, view: View): readonly Proposal[] {
   const rejected = onCandidate('acceptance').filter(run => run.report?.record?.observations.some(item => item.result === 'fail'))
   if (rejected.length > 0) return write(rejected.map(run => run.id))
 
-  const last = onCandidate('review').at(-1)
-  if (!last) return review()
+  // Only the last review of these files can count, and only while its basis does and for the choices it was made
+  // under. The answer about its own objection is not one of them.
+  const last = runs.findLast(run => (run.applied === 'applied' || run.applied === 'none') && !run.retracted
+    && intentOf(run).purpose === 'review' && intentOf(run).definition.candidate === candidate)
+  const counts = last && startCheck(state, intentOf(last).work).r !== 'stale_intent' && requires.every(item => item.questionId.startsWith(`ask:${last.id}.`)
+    || intentOf(last).work.requires.some(other => other.questionId === item.questionId && other.version === item.version))
+  // A choice that is still to be made would call for yet another review.
+  const undecided = active.some(({ ref, origin }) => origin.from === 'registered' && origin.spec.kind === 'tradeoff' && origin.spec.impact === 'delivery'
+    && questionStatus(state, ref) !== 'closed')
+  if (last && !counts && undecided) return retries
+  if (!last || !counts) return review()
   if (last.report?.verdict === 'revise') return write([last.id])
   if (last.report?.verdict !== 'dispute') return []
   if (answerAbout(last, 'revise')) return write([last.id])
