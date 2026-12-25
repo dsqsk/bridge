@@ -139,7 +139,10 @@ test('P7 P19 each rule gives the figure it promises, and says so when it cannot'
     ['not a number', rows({ op: 'sum', field: 'ms' }, 0), lines({ ms: '1' })], ['misspelt field', rows({ op: 'sum', field: 'mss' }, 0), lines({ ms: 1 })],
     ['misspelt filter', { kind: 'rows', where: { okk: true }, of: { op: 'count' }, compare: '=', value: 0 }, lines({ ok: true })],
     ['no UTF-8', { kind: 'text', includes: 'a' }, Buffer.from([0x61, 0xff])], ['nested too deep', { kind: 'value', pointer: '', equals: [] }, deep],
-    ['too large a sum', rows({ op: 'sum', field: 'ms' }, 0), '{"ms":1e308}\n{"ms":1e308}\n'],
+    ['a number too large to be one', { kind: 'value', pointer: '', equals: null }, '1e400'],
+    ['the same further down', { kind: 'value', pointer: '/a', equals: [null] }, '{"a":[1e400]}'],
+    ['a number that is read as another one', { kind: 'value', pointer: '', equals: 1 }, '9007199254740993'],
+    ['too large a sum', rows({ op: 'sum', field: 'ms' }, 0), '{"ms":9007199254740991}\n{"ms":9007199254740991}\n'],
   ]
   for (const [name, rule, body] of broken) {
     assert.match(await ask(rule, body), /^候选无法用于检查 x/, name)
@@ -164,8 +167,10 @@ test('P7 candidate and sample are compared row by row, and repeated or missing k
   assert.equal(results((await ask(lines({ id: 1 }, { id: 2, amount: 20 }), LEDGER)).out), 'fail')
   assert.equal(results((await ask(LEDGER + LEDGER, LEDGER)).out), 'fail')
   assert.match(results((await ask(LEDGER + LEDGER, LEDGER, 'check')).out), /键 1 重复/)
+  // Nothing on both sides agrees, nothing on one side does not.
+  assert.deepEqual([results((await ask('', '')).out), results((await ask(LEDGER, '')).out), results((await ask('', LEDGER)).out)], ['pass', 'fail', 'fail'])
   // The sample itself is no use. That is never the fault of the candidate.
-  for (const [frozen, why] of [[LEDGER + LEDGER, /重复/], ['', /没有数据/], [lines({ id: 1 }), /没有字段 amount/], ['{', /不是 JSON/]] as const) {
+  for (const [frozen, why] of [[LEDGER + LEDGER, /重复/], ['{"id":1,"amount":1e400}', /无法精确读取/], [lines({ id: 1 }), /没有字段 amount/], ['{', /不是 JSON/]] as const) {
     assert.match(results((await ask(LEDGER, frozen)).out), new RegExp('^样例 books 无法用于检查 refunds.*' + why.source))
   }
 })
@@ -199,11 +204,25 @@ test('P3 P4 P24 nothing outside the snapshot is read, and nothing blocks the che
   assert.equal(results((await once(where, { spec, claim: { purpose: 'acceptance' } })).out), 'fail')
   // Whether it exists is the question itself here, so that has an answer.
   assert.equal(results((await once(where, { spec: { ...spec, rule: { kind: 'text' } } })).out), 'fail')
-  // A sample that the author could change is none.
-  const inside: Sample = { ...sample(where, 'books', LEDGER), path: join(where.workspace, 'books') }
-  writeFileSync(file.replace('refunds', 'x'), LEDGER)
-  writeFileSync(inside.path, LEDGER)
-  assert.match(results((await once(where, { spec: { ...matches, candidate: 'src/x.jsonl' }, samples: [inside] })).out), /在工作区里/)
+})
+
+test('P3 nothing a checker relies on may lie in the workspace, not even through a link', async t => {
+  const where = dirs(t)
+  const trace = sample(where, 'trace', TRACE)
+  const within = join(where.workspace, 'trace')
+  writeFileSync(within, TRACE)
+  const byLink = join(where.base, 'link')
+  symlinkSync(where.workspace, byLink)
+  // The check never gets the path of the workspace, so only the engine can notice.
+  const begin = (path: string, evidenceDir = where.evidenceDir) => {
+    const checker = createProbe({ id: 'probe', specs: [slow()], samples: [{ ...trace, path }], evidenceDir })
+    assert.deepEqual(checker.detached, ['slow'])
+    return start(t, where, { checkers: [checker] })
+  }
+  for (const [path, evidence] of [[within], [join(byLink, 'trace')], [trace.path, join(where.workspace, 'new', 'evidence')], [trace.path, join(byLink, 'evidence')]] as const) {
+    await assert.rejects(begin(path, evidence), /must not keep .* in the workspace/)
+  }
+  await begin(trace.path)
 })
 
 test('P6 P19 beyond a bound nothing is said, and nothing is left behind', async t => {
@@ -410,11 +429,11 @@ test('P1 a fact that a sample can settle is settled without asking, and the goal
   assert.equal((await briefOf(bench)).decisions.some(item => item.kind === 'answer'), false)
 })
 
-test('P2 a counterexample beats models that say it passes', async t => {
+test('P2 a counterexample sends the candidate back before a reviewer is even asked', async t => {
   const bench = await start(t, dirs(t), { author: [write(WRONG), write(LEDGER)] })
   await create(bench)
   register(bench, { questionId: 'fine', expectedChecks: ['quick'], impact: 'none' })
-  // The author and the reviewer both claim success. The reviewer is not even asked about the wrong version.
+  // The author claims success.
   await bench.runtime.step()
   const failed = await bench.runtime.step()
   assert.deepEqual([failed.status, bench.reviewer.works.length], ['run_reported', 0])
@@ -423,6 +442,26 @@ test('P2 a counterexample beats models that say it passes', async t => {
   assert.equal(bench.author.works.length, 2)
   assert.match(feedbackOf(bench), /检查 refunds 未通过/)
   assert.equal((await asked(bench)).length, 0)
+  await ready(bench)
+})
+
+test('P2 a counterexample beats two models that both said it passes', async t => {
+  const where = dirs(t)
+  // At first the frozen sample itself is wrong, so everybody agrees.
+  let bench = await start(t, where, { author: [write(WRONG)], checkers: [standard(where, undefined, { books: sample(where, 'books', WRONG) })] })
+  await create(bench)
+  await drain(bench)
+  await ready(bench)
+  assert.equal(bench.reviewer.works.length, 1)
+  await bench.runtime.close()
+  bench = await start(t, where, { author: [write(LEDGER)] })
+  assert.deepEqual(await gaps(bench), ['evidence_invalid'])
+  reopen(bench, 'q-acc-refunds', (await evidenceOf(bench, 'q-acc-refunds'))[0]!.question.version)
+  assert.equal((await bench.runtime.step()).status, 'run_reported')
+  assert.deepEqual((await evidenceOf(bench, 'q-acc-refunds')).map(item => item.result), ['fail'])
+  assert.ok((await gaps(bench)).includes('requirement'))
+  await drain(bench)
+  assert.deepEqual([bench.author.works.length, bench.reviewer.works.length], [1, 1])
   await ready(bench)
 })
 
@@ -638,6 +677,7 @@ test('P10 the audit names every difference between record, material and what is 
   const cases: [string, typeof subject, RegExp][] = [
     ['one left out', record([one]), /逐条对不上/], ['another order', record([two, one]), /逐条对不上/], ['another count', record([one, two], 1), /逐条对不上/],
     ['another result', record([one, { ...two, result: 'pass' }]), /逐条对不上/], ['another measurement', record([one, { ...two, measurement: 1 }]), /逐条对不上/],
+    ['a path that leads nowhere', record(out.observations.map(item => ({ ...item, material: '/nowhere/' + item.materialDigest + '.json' }))), /同一份材料/],
     ['two materials', record([one, { ...two, materialDigest: 'x' }]), /同一份材料/], ['nothing', record([]), /同一份材料/],
     ['another run', { ...subject, runId: 8 }, /另一次运行/], ['another snapshot', { ...subject, inputSnapshot: 'x' }, /另一次运行/],
     ['another purpose', { ...subject, purpose: 'check' }, /另一次运行/], ['another definition', { ...subject, definitionDigest: 'x' }, /另一次运行/],
@@ -659,7 +699,7 @@ test('P10 the audit names every difference between record, material and what is 
   const forge = async (text: string, cited = 2) => {
     const digest = sha(text)
     writeFileSync(join(where.evidenceDir, digest + '.json'), text)
-    const observations = out.observations.map(item => ({ ...item, result: 'pass' as const, material: digest + '.json', materialDigest: digest }))
+    const observations = out.observations.map(item => ({ ...item, result: 'pass' as const, material: join(where.evidenceDir, digest + '.json'), materialDigest: digest }))
     return (await probe.audit({ ...record(observations), cited: subject.cited.slice(0, cited).map(item => ({ ...item, result: 'pass' })) })).faults.join()
   }
   assert.match(await forge(body.replace('"result":"fail"', '"result":"pass"')), /结论不同/)
@@ -809,6 +849,29 @@ test('P12 F8 P22 a choice changed or added after the review is reviewed again', 
     await ready(bench)
     await bench.runtime.close()
   }
+})
+
+test('P13 P22 a review made under other permissions is made again, once for each change', async t => {
+  const bench = await start(t, dirs(t))
+  const grant = (version: number, state: 'granted' | 'revoked') => allow(bench, version, undefined, [{ permission: 'read:trace', state }])
+  await create(bench)
+  await drain(bench)
+  await ready(bench)
+  register(bench, { questionId: 'peak', impact: 'start', permission: 'read:trace' })
+  assert.deepEqual(await drain(bench), [])
+  grant(2, 'granted')
+  assert.deepEqual(await drain(bench), ['run_reported', 'run_reported'])
+  await ready(bench)
+  grant(3, 'revoked')
+  assert.equal((await bench.runtime.verifyGoal('g')).ready, false)
+  grant(4, 'granted')
+  await drain(bench)
+  await ready(bench)
+  assert.deepEqual([bench.author.works.length, bench.reviewer.works.length, await drain(bench)], [1, 3, []])
+  // A permission that nothing here rests on changes nothing.
+  allow(bench, 5, undefined, [{ permission: 'read:trace', state: 'granted' }, { permission: 'other', state: 'granted' }])
+  assert.deepEqual(await drain(bench), [])
+  await ready(bench)
 })
 
 test('P12 F5 P13 an objection of the reviewer is a gap although nothing else is missing', async t => {

@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { link, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises'
-import { isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { link, mkdir, readdir, readFile, realpath, rm, writeFile } from 'node:fs/promises'
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { createManifest, sealManifest, verifyManifest, type Issue, type Manifest, type Verification } from './artifacts.ts'
 import { Unconfirmed, type Executor, type Work } from './core/executor.ts'
 import {
@@ -64,6 +64,9 @@ export interface Checker {
   readonly checks: readonly string[]
   // Those among them that never read the workspace. They do not wait for it and get an empty path.
   readonly detached?: readonly string[]
+  // Absolute paths it reads or writes on its own account. None may lie in the workspace, where the author could
+  // change them. The engine makes sure of that when it starts.
+  readonly outside?: readonly string[]
   // What the claimed checks are going to read. Without it, nothing may be read once the user has set terms.
   inputs?(claim: Claim): Inputs
   // With the files of the input snapshot, unless the work has no access to the workspace.
@@ -238,6 +241,12 @@ export class Runtime {
     if (!options.allow.length) throw new Error('Empty authorization')
     const executors = register(options.executors, 'executor')
     const checkers = register(options.project?.checkers ?? [], 'checker', executors)
+    const real = await realOf(workspace)
+    for (const { id, outside } of checkers.values()) {
+      for (const path of outside ?? []) {
+        if (inside(real, await realOf(absolute(path, 'Path of ' + id)))) throw new Error(`Checker ${id} must not keep ${path} in the workspace`)
+      }
+    }
     await mkdir(join(state, 'manifests'), { recursive: true })
 
     const lock = EngineLock.acquire(state, workspace, options.takeOver)
@@ -1097,6 +1106,16 @@ function unchanged(previous: Manifest, next: Manifest) {
 function absolute(path: string, label: string) {
   if (typeof path !== 'string' || !path.trim() || !isAbsolute(path)) throw new Error(label + ' must be an absolute path')
   return resolve(path)
+}
+
+// Where this path really lies, without links. What does not exist yet lies where its parent does.
+async function realOf(path: string): Promise<string> {
+  try {
+    return await realpath(path)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT' || dirname(path) === path) throw error
+    return join(await realOf(dirname(path)), basename(path))
+  }
 }
 
 function inside(parent: string, child: string) {

@@ -1613,10 +1613,11 @@ export class Ledger {
     const common = { root: ref(root), candidate, policyVersion: goal.policyVersion }
     const evidence = relevantEvidence(state, [root, ...requires])
     // What this work is: no wording, time or executor. Checks do not depend on branch or seat either.
-    const identity = digestOf(checks !== undefined ? { ...common, checks, measurement: goal.measurement } : {
+    const plain = digestOf(checks !== undefined ? { ...common, checks, measurement: goal.measurement } : {
       ...common, goalRevision: state.goal.goalRevision, requires: sortRefs(requires), branch: proposal.branch.id, purpose, mode: mode ?? null,
       seat: proposal.seat ?? null, operation: proposal.operation, produces: proposal.produces ?? null, materials, reports, evidence,
     })
+    const identity = purpose === 'review' ? renewed(draft, plain) : plain
     const again = repeated(draft, question, identity, checks, retryOf)
     if (again !== undefined) return again
 
@@ -2031,6 +2032,14 @@ function checkFault(state: GoalState, question: Question, proposal: Proposal, ex
   // Work without access waits for nobody, so a check that reads files may not claim to be that.
   if (proposal.access === 'none' && !checks.every(name => executor.detached?.includes(name))) return 'check_needs_workspace'
   return usesSnapshot(question) && state.candidate.snapshotId === null ? 'candidate_required' : undefined
+}
+
+// A review whose basis is gone, such as the permissions of that time, may be made again. It is then other
+// work than the one it replaces, and that one still counts as made.
+function renewed(draft: Draft, identity: string): string {
+  const old = draft.intents.find(item => item.context.identity === identity && item.status === 'done' && standing(draft, item) === 'counts'
+    && startCheck(draft.goal.state, item.work).r === 'stale_intent')
+  return old ? renewed(draft, digestOf({ identity, renews: old.id })) : identity
 }
 
 // Whether this work was done before, and if so, whether it may be done again.

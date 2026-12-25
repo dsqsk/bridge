@@ -1,4 +1,4 @@
-import { questionStatus, type Question, type QuestionRef } from './core/goal.ts'
+import { questionStatus, startCheck, type Question, type QuestionRef } from './core/goal.ts'
 import { DISPUTED, type Ask, type Ended, type Intent, type Proposal, type Run, type View } from './ledger.ts'
 
 // The first policy: one author, one reviewer and some checkers per goal. Pure functions; they only
@@ -156,8 +156,9 @@ function next(seats: Seats, view: View): readonly Proposal[] {
   const rejected = onCandidate('acceptance').filter(run => run.report?.record?.observations.some(item => item.result === 'fail'))
   if (rejected.length > 0) return write(rejected.map(run => run.id))
 
-  // A review counts only for the choices it was made under. The answer about its own objection is not one of them.
-  const last = onCandidate('review').filter(run => requires.every(item => item.questionId.startsWith(`ask:${run.id}.`)
+  // A review counts only as long as its basis does, and for the choices it was made under. The answer about its
+  // own objection is not one of them.
+  const last = onCandidate('review').filter(run => startCheck(state, intentOf(run).work).r !== 'stale_intent' && requires.every(item => item.questionId.startsWith(`ask:${run.id}.`)
     || intentOf(run).work.requires.some(other => other.questionId === item.questionId && other.version === item.version))).at(-1)
   if (!last) return review()
   if (last.report?.verdict === 'revise') return write([last.id])

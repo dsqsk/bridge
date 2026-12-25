@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { constants } from 'node:fs'
 import { link, mkdir, open, readFile, rm, writeFile } from 'node:fs/promises'
-import { basename, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { isAbsolute, join, resolve } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import { normalize, realParents, realRoot, type Manifest } from './artifacts.ts'
 import type { CheckRecord, Claim } from './ledger.ts'
@@ -167,6 +167,7 @@ export function createProbe(options: ProbeOptions): Probe {
     id,
     checks: Object.freeze([...specs.keys()]),
     detached: Object.freeze([...specs.values()].filter(({ spec }) => spec.candidate === undefined).map(({ spec }) => spec.name)),
+    outside: Object.freeze([evidenceDir, ...[...samples.values()].map(item => item.path)]),
     evidence: read,
 
     inputs(claim: Claim): Inputs {
@@ -181,7 +182,6 @@ export function createProbe(options: ProbeOptions): Probe {
         const reader = new Reader(bounds, signal, workspace, manifest)
         for (const { spec } of own) admit(spec, claim, samples)
         if (unique(own.flatMap(({ spec }) => spec.samples ?? [])).length > bounds.samples) throw new Unclear(`样例超过 ${bounds.samples} 个`)
-        if (own.some(({ spec }) => spec.candidate !== undefined) && inside(workspace, evidenceDir)) throw new Unclear('检查记录的目录在工作区里')
 
         const observations: ProbeEvidence['observations'][number][] = []
         for (const { spec } of own) {
@@ -218,7 +218,8 @@ export function createProbe(options: ProbeOptions): Probe {
       const { record, purpose, definition, definitionDigest, inputSnapshot, runId, cited } = subject
       const faults: string[] = []
       const [first] = record.observations
-      if (!first || record.observations.some(item => item.materialDigest !== first.materialDigest || basename(item.material) !== first.materialDigest + '.json')) {
+      // The user is shown this path, so it has to be the one that is looked at here.
+      if (!first || record.observations.some(item => item.materialDigest !== first.materialDigest || item.material !== join(evidenceDir, first.materialDigest + '.json'))) {
         return { faults: ['记录没有指向同一份材料'], notes: [] }
       }
       let evidence: ProbeEvidence
@@ -317,7 +318,7 @@ async function measure(spec: CheckSpec, sample: Sample | undefined, purpose: Cla
       throw new Damaged('没有文件 ' + path)
     }
     const body = (mine ?? frozen)!
-    if (rule.kind === 'match') return compareRows(rule, rowsOf(mine!, reader), ofSample(() => rowsOf(frozen!, reader, true)), ofSample)
+    if (rule.kind === 'match') return compareRows(rule, rowsOf(mine!, reader), ofSample(() => rowsOf(frozen!, reader)), ofSample)
     if (rule.kind === 'rows') return { measured: total(rule, rowsOf(body, reader), name) }
     return { measured: rule.kind === 'text' ? textOf(rule, body) : valueOf(rule, body) }
   }
@@ -393,10 +394,9 @@ function valueOf({ pointer }: Extract<Rule, { kind: 'value' }>, body: Buffer): M
 }
 
 type Row = Readonly<Record<string, Json>>
-function rowsOf(body: Buffer, reader: Reader, filled = false): Row[] {
+function rowsOf(body: Buffer, reader: Reader): Row[] {
   const lines = decode(body).split('\n').filter(line => line.trim() !== '')
   reader.count(lines.length)
-  if (filled && lines.length === 0) throw new Damaged('没有数据')
   return lines.map((line, index) => {
     const row = parse(line, index + 1)
     if (typeof row !== 'object' || row === null || Array.isArray(row)) throw new Damaged(`第 ${index + 1} 行不是对象`)
@@ -422,7 +422,7 @@ function total({ where, of }: Extract<Rule, { kind: 'rows' }>, rows: readonly Ro
   if (of.op !== 'sum' && values.length === 0) throw new Unclear(`检查 ${check} 没有符合条件的数据`)
   const value = of.op === 'sum' ? values.reduce((sum, item) => sum + item, 0)
     : of.op === 'min' ? values[0]! : of.op === 'max' ? values.at(-1)! : values[Math.ceil(values.length * 95 / 100) - 1]!
-  if (!Number.isFinite(value)) throw new Damaged('合计超出可表示的范围')
+  if (Math.abs(value) > Number.MAX_SAFE_INTEGER) throw new Damaged('合计超出可精确表示的范围')
   return { kind: 'rows', rows: kept.length, value }
 }
 
@@ -512,8 +512,7 @@ class Reader {
     const key = 'sample ' + sample.id
     const known = this.#known.get(key)
     if (known) return known
-    // Where a sample lies is configured, so links above it are part of what is trusted, as for the workspace.
-    if (this.#workspace !== '' && inside(this.#workspace, sample.path)) throw new Unclear(`样例 ${sample.id} 在工作区里，作者可以改动它`)
+    // Where a sample lies is configured, and the engine made sure that it is not in the workspace.
     const body = await this.#read(sample.path, '样例 ' + sample.id)
     if (sha256(body) !== sample.sha256) throw new Unclear(`样例 ${sample.id} 与登记的内容不同`)
     this.samples.push({ sample, size: body.length })
@@ -687,16 +686,18 @@ function decode(body: Buffer): string {
 
 function parse(text: string, line?: number): Json {
   try {
-    return JSON.parse(text) as Json
+    return exact(JSON.parse(text) as Json)
   } catch (error) {
-    if (error instanceof RangeError) throw error
+    if (error instanceof RangeError || error instanceof Damaged) throw error
     throw new Damaged(line === undefined ? '不是 JSON' : `第 ${line} 行不是 JSON`)
   }
 }
 
-function inside(parent: string, child: string): boolean {
-  const path = relative(parent, child)
-  return path === '' || (path !== '..' && !path.startsWith('..' + sep) && !isAbsolute(path))
+// Beyond these numbers two different ones in the file may be read as the same, or as infinite.
+function exact(value: Json): Json {
+  if (typeof value === 'number' && Math.abs(value) > Number.MAX_SAFE_INTEGER) throw new Damaged('有无法精确读取的数')
+  if (typeof value === 'object' && value !== null) for (const item of Object.values(value)) exact(item)
+  return value
 }
 
 function hasText(value: unknown): value is string {
