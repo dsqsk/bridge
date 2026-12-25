@@ -232,7 +232,10 @@ function compared(view) {
 
 function decide(view, voices) {
   const saved = view.decision
+  // The version the user began from goes with the decision. If the record or the decision changes
+  // meanwhile, elsewhere or in another window, the server refuses it instead of overwriting.
   const draft = drafts.get(view.id) ?? { choice: saved?.choice ?? '', note: saved?.note ?? '' }
+  draft.revision ??= view.revision
   const change = part => { Object.assign(draft, part); drafts.set(view.id, draft); button.disabled = !draft.choice }
   const radio = (value, ...label) => el('label', { class: 'choice' },
     el('input', { type: 'radio', name: 'choice', value, checked: draft.choice === value, onchange: () => change({ choice: value }) }), ...label)
@@ -252,6 +255,11 @@ function decide(view, voices) {
       document.getElementById('next')?.scrollIntoView({ block: 'center' })
     } catch (error) {
       say('没有保存：' + error.message)
+      // Refused, perhaps as out of date: the choice stays, and the version is taken again from the
+      // next page shown, so a save is only ever made on what the user has seen.
+      delete draft.revision
+      seenView = ''
+      await refresh()
       button.disabled = false
     }
   }
@@ -316,7 +324,7 @@ function launch(view) {
     if (action === 'check') button.textContent = '正在检查…'
     try {
       done(JSON.parse(await api('/api/discussions/' + view.id + '/' + action, {
-        method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+        method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify(typeof body === 'function' ? body() : body),
       })))
     } catch (error) {
       say('没有执行：' + error.message)
@@ -329,11 +337,23 @@ function launch(view) {
     if (shown?.id === view.id) renderView(shown)
   }) }, known ? '重新检查' : '检查能否执行')
   const ready = known?.filter(item => item.ready).length ?? 0
+  // An interrupted run may have spent quota: running again needs the user to say how much.
+  const interrupted = run?.status === 'interrupted'
+  const calls = interrupted && el('input', { type: 'text', inputmode: 'numeric', size: '6', placeholder: '次数', 'aria-label': '上次调用了几次' })
+  const body = () => {
+    const given = calls?.value.trim()
+    return {
+      decidedAt: view.decision.decidedAt, after: run?.confirmedAt ?? null,
+      ...(interrupted ? { reconciled: { discussion: run.discussion, calls: given === '不知道' ? 'unknown' : given === '' ? undefined : Number(given) } } : {}),
+    }
+  }
   return el('div', {}, state,
+    interrupted && el('p', { class: 'warn' }, '重新执行前，先在终端或客户端的用量页面核对上一次实际调用了几次客户端。查不清就填“不知道”，不要填 0。'),
+    interrupted && el('label', {}, '上一次调用了 ', calls, ' 次'),
     known && el('ul', { class: 'checks' }, known.map(item => el('li', {}, item.id + (item.ready ? '：可用' : '：不可用，' + item.reason)))),
     known && ready < 2 && el('p', {}, '至少要有 2 家可用才能讨论，现在不能执行。'),
     el('div', { class: 'actions' },
-      ready >= 2 && el('button', { type: 'button', class: 'go', onclick: call('run', { decidedAt: view.decision.decidedAt }, () => {
+      ready >= 2 && el('button', { type: 'button', class: 'go', onclick: call('run', body, () => {
         checks.delete(key)
         say('已开始执行')
         refresh()
@@ -394,10 +414,50 @@ function empty() {
     el('p', { class: 'quiet' }, '加上 --live 才会真实调用模型。讨论开始后，这里会自动出现进展。'))
 }
 
+// Questions of the engine's goals. One answer number per question version, kept until it is
+// recorded: a second click, or the same click sent again, is the same answer and counts once.
+const inbox = document.getElementById('inbox')
+const answerIds = new Map()
+let seenInbox = ''
+
+function renderInbox({ available, questions }) {
+  inbox.hidden = !available || !questions.length
+  if (inbox.hidden) return inbox.replaceChildren()
+  const choose = (item, option) => async event => {
+    for (const button of event.target.parentElement.querySelectorAll('button')) button.disabled = true
+    if (!answerIds.has(item.key)) answerIds.set(item.key, crypto.randomUUID())
+    try {
+      const response = await fetch('/api/inbox/answer', {
+        method: 'PUT', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ goalId: item.goalId, goalRevision: item.goalRevision, questionId: item.questionId, version: item.version,
+          choice: option.id, answerId: answerIds.get(item.key) }),
+      })
+      const result = await response.json()
+      if (!response.ok) throw new Error(result.error)
+      answerIds.delete(item.key)
+      say(result.r === 'duplicate' ? '这个答复已经登记过，没有重复登记' : '答复已登记')
+    } catch (error) {
+      // Refused: the next choice is a new answer. Lost on the way: sent again it stays the same one.
+      if (!(error instanceof TypeError)) answerIds.delete(item.key)
+      say(error instanceof TypeError ? '不确定是否已登记，可以再点一次，不会重复登记' : '没有登记：' + error.message)
+    }
+    seenInbox = ''
+    refresh()
+  }
+  inbox.replaceChildren(el('h2', {}, '等你回答'), ...questions.map(item => el('article', { class: 'ask' },
+    el('p', { class: 'item-meta' }, item.statement + (item.holds ? '，目标在等这个答复' : '')),
+    el('p', {}, item.text),
+    el('p', { class: 'quiet' }, '版本 ' + item.key),
+    el('div', { class: 'actions' }, item.options.map(option => el('button', { type: 'button', class: 'second', onclick: choose(item, option) }, option.text))))))
+}
+
 let turn = 0
 async function refresh() {
   const mine = ++turn
   try {
+    const asked = await api('/api/inbox')
+    if (mine !== turn) return
+    if (asked !== seenInbox) { seenInbox = asked; renderInbox(JSON.parse(asked)) }
     const listed = await api('/api/discussions')
     if (mine !== turn) return
     const { discussions, unreadable } = JSON.parse(listed)

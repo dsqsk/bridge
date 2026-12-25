@@ -38,7 +38,10 @@ async function setup(t: TestContext, kind: Kind = 'question', launcher?: Launche
   }
   const put = (id: string, body: string, from = origin, action = 'decision') =>
     fetch(origin + '/api/discussions/' + id + '/' + action, { method: 'PUT', headers: { origin: from }, body })
-  return { dir, directory, id: discussion.id, origin, get, put }
+  // A decision made on the version the page shows now.
+  const decide = async (id: string, choice: string, note = '', from = origin) =>
+    put(id, JSON.stringify({ choice, note, revision: (await get('/api/discussions/' + id)).body.revision }), from)
+  return { dir, directory, id: discussion.id, origin, get, put, decide }
 }
 
 test('lists a saved discussion and shows its claims by outcome', async t => {
@@ -52,10 +55,10 @@ test('lists a saved discussion and shows its claims by outcome', async t => {
 })
 
 test('stores the decision beside the record, without touching the record', async t => {
-  const { id, directory, get, put } = await setup(t)
+  const { id, directory, get, decide } = await setup(t)
   const before = await readFile(join(directory, 'discussion.json'), 'utf8')
-  assert.equal((await put(id, JSON.stringify({ choice: 'B', note: ' 先测量 ' }))).status, 200)
-  assert.equal((await put(id, JSON.stringify({ choice: 'none', note: '再想想' }))).status, 200)
+  assert.equal((await decide(id, 'B', ' 先测量 ')).status, 200)
+  assert.equal((await decide(id, 'none', '再想想')).status, 200)
   const { body } = await get('/api/discussions/' + id)
   assert.equal(body.decision.choice, 'none')
   assert.equal(body.decision.note, '再想想')
@@ -73,7 +76,7 @@ test('refuses invalid decisions and saves nothing', async t => {
 })
 
 test('a running discussion shows partial answers but takes no decision', async t => {
-  const { id, directory, get, put } = await setup(t)
+  const { id, directory, get, decide } = await setup(t)
   const file = join(directory, 'discussion.json')
   const saved = JSON.parse(await readFile(file, 'utf8'))
   saved.status = 'running'
@@ -85,12 +88,12 @@ test('a running discussion shows partial answers but takes no decision', async t
   assert.equal(body.status, 'running')
   assert.equal(body.seats[0].proposal.position, '甲 的结论')
   assert.deepEqual(body.outcomes, [])
-  assert.equal((await put(id, JSON.stringify({ choice: 'A', note: '' }))).status, 409)
+  assert.equal((await decide(id, 'A')).status, 409)
 })
 
 test('refuses other websites and foreign host names', async t => {
-  const { id, origin, put } = await setup(t)
-  assert.equal((await put(id, JSON.stringify({ choice: 'A', note: '' }), 'https://example.com')).status, 403)
+  const { id, origin, decide } = await setup(t)
+  assert.equal((await decide(id, 'A', '', 'https://example.com')).status, 403)
   const code = await new Promise((done, fail) => {
     request(origin + '/api/discussions', { headers: { host: 'example.com:80' } }, response => { response.resume(); done(response.statusCode) })
       .on('error', fail).end()
@@ -138,14 +141,14 @@ test('an empty or missing folder lists nothing', async t => {
 })
 
 test('an unscored review never sends authors, stances or conclusions', async t => {
-  const { id, directory, get, put } = await setup(t, 'review')
+  const { id, directory, get, decide } = await setup(t, 'review')
   const { body } = await get('/api/discussions/' + id)
   assert.equal(body.blind, true)
   assert.deepEqual(body.findings.map((item: any) => item.text).sort(), ['一号 的主张', '二号 的主张'])
   assert.equal(body.unscorable, undefined)
   assert.deepEqual(body.seats[0], { name: 'A', proposed: true, critiqued: true })
   assert.ok(!/"participant"|"stance"|的结论|最终结论|理由/.test(JSON.stringify(body)))
-  assert.equal((await put(id, JSON.stringify({ choice: 'A', note: '' }))).status, 409)
+  assert.equal((await decide(id, 'A')).status, 409)
   // The same holds while it runs.
   const file = join(directory, 'discussion.json')
   await writeFile(file, (await readFile(file, 'utf8')).replace('"complete"', '"running"'))
@@ -281,10 +284,10 @@ function follow() {
 
 test('a decision becomes a task, and only a confirmation runs it, once', async t => {
   const { state, launcher } = follow()
-  const { dir, id, get, put } = await setup(t, 'question', launcher)
+  const { dir, id, get, put, decide } = await setup(t, 'question', launcher)
   state.dir = dir
   assert.equal((await put(id, '{"decidedAt":"x"}', undefined, 'run')).status, 409)
-  await put(id, JSON.stringify({ choice: 'B', note: '先做小的' }))
+  await decide(id, 'B', '先做小的')
   const { body } = await get('/api/discussions/' + id)
   assert.match(body.next.question, /乙 的最终结论/)
   assert.match(body.next.question, /先做小的/)
@@ -293,7 +296,7 @@ test('a decision becomes a task, and only a confirmation runs it, once', async t
   assert.equal(checked.participants[1].reason, '未登录')
   assert.equal(state.runs, 0)
 
-  const confirm = (decidedAt = body.decision.decidedAt, from?: string) => put(id, JSON.stringify({ decidedAt }), from, 'run')
+  const confirm = (decidedAt = body.decision.decidedAt, from?: string) => put(id, JSON.stringify({ decidedAt, after: null }), from, 'run')
   assert.equal((await confirm('2020-01-01T00:00:00.000Z')).status, 409)
   assert.equal((await confirm(undefined, 'https://example.com')).status, 403)
   assert.equal(state.runs, 0)
@@ -308,41 +311,144 @@ test('a decision becomes a task, and only a confirmation runs it, once', async t
   assert.equal(run.status, 'complete')
   assert.equal((await get('/api/discussions/' + run.discussion)).body.question, body.next.question)
   assert.equal((await confirm()).status, 409)
+  assert.equal((await put(id, JSON.stringify({ decidedAt: body.decision.decidedAt, after: run.confirmedAt }), undefined, 'run')).status, 409, 'done once')
   assert.equal(state.runs, 1)
   // A new decision is a new task that has not run.
-  await put(id, JSON.stringify({ choice: 'A', note: '' }))
+  await decide(id, 'A')
   assert.equal((await get('/api/discussions/' + id)).body.next.run, undefined)
 })
 
 test('a run that never started is reported and may be confirmed again, never by itself', async t => {
   const { state, launcher } = follow()
-  const { dir, id, get, put } = await setup(t, 'question', launcher)
+  const { dir, id, get, put, decide } = await setup(t, 'question', launcher)
   Object.assign(state, { dir, crash: true })
-  await put(id, JSON.stringify({ choice: 'A', note: '' }))
+  await decide(id, 'A')
   const { decidedAt } = (await get('/api/discussions/' + id)).body.decision
-  assert.equal((await put(id, JSON.stringify({ decidedAt }), undefined, 'run')).status, 200)
+  assert.equal((await put(id, JSON.stringify({ decidedAt, after: null }), undefined, 'run')).status, 200)
   await state.last
-  assert.equal((await get('/api/discussions/' + id)).body.next.run.status, 'not-started')
+  const { run } = (await get('/api/discussions/' + id)).body.next
+  assert.equal(run.status, 'not-started')
   assert.equal(state.runs, 1)
   state.crash = false
-  assert.equal((await put(id, JSON.stringify({ decidedAt }), undefined, 'run')).status, 200)
+  // The same click sent again has not seen the attempt that failed: it starts nothing.
+  assert.equal((await put(id, JSON.stringify({ decidedAt, after: null }), undefined, 'run')).status, 409)
+  assert.equal((await put(id, JSON.stringify({ decidedAt }), undefined, 'run')).status, 409)
+  assert.equal(state.runs, 1)
+  assert.equal((await put(id, JSON.stringify({ decidedAt, after: run.confirmedAt }), undefined, 'run')).status, 200)
   await state.last
   assert.equal((await get('/api/discussions/' + id)).body.next.run.status, 'complete')
+  assert.equal(state.runs, 2)
 })
 
 test('refuses to run beside another live discussion, or without a launcher', async t => {
   const { state, launcher } = follow()
-  const { dir, id, get, put } = await setup(t, 'question', launcher)
-  await put(id, JSON.stringify({ choice: 'A', note: '' }))
+  const { dir, id, get, put, decide } = await setup(t, 'question', launcher)
+  await decide(id, 'A')
   const { decidedAt } = (await get('/api/discussions/' + id)).body.decision
   const other = '2026-01-01-00-00-00-bbbbbbbb'
   await mkdir(join(dir, other))
   await writeFile(join(dir, other, 'discussion.json'), JSON.stringify({ id: other, kind: 'question', question: 'q', startedAt: '2026-01-01T00:00:00.000Z', status: 'running', seats: [], failures: [] }))
-  assert.equal((await put(id, JSON.stringify({ decidedAt }), undefined, 'run')).status, 409)
+  assert.equal((await put(id, JSON.stringify({ decidedAt, after: null }), undefined, 'run')).status, 409)
   assert.equal(state.runs, 0)
   const plain = await setup(t)
-  await plain.put(plain.id, JSON.stringify({ choice: 'A', note: '' }))
+  await plain.decide(plain.id, 'A')
   const { body } = await plain.get('/api/discussions/' + plain.id)
   assert.equal(body.next.runnable, false)
-  assert.equal((await plain.put(plain.id, JSON.stringify({ decidedAt: body.decision.decidedAt }), undefined, 'run')).status, 409)
+  assert.equal((await plain.put(plain.id, JSON.stringify({ decidedAt: body.decision.decidedAt, after: null }), undefined, 'run')).status, 409)
+})
+
+// ---------- B13: one version for page and terminal, once per answer ----------
+
+test('a decision sent twice is recorded once; one made on an older version is refused and changes nothing', async t => {
+  const { id, directory, get, put } = await setup(t)
+  const { revision } = (await get('/api/discussions/' + id)).body
+  const send = (choice: string, note: string, seen = revision) => put(id, JSON.stringify({ choice, note, revision: seen }))
+  // A double click: both requests carry the same version and content.
+  const codes = (await Promise.all([send('B', '先测量'), send('B', '先测量')])).map(item => item.status)
+  assert.deepEqual(codes, [200, 200])
+  const first = (await get('/api/discussions/' + id)).body
+  assert.notEqual(first.revision, revision)
+  assert.equal((await send('B', '先测量')).status, 200, 'the same answer again')
+  const again = (await get('/api/discussions/' + id)).body
+  assert.equal(again.decision.decidedAt, first.decision.decidedAt, 'not decided a second time')
+  assert.equal(again.revision, first.revision)
+  // An old page, or another window, chose differently on what it saw before.
+  const stale = await send('A', '')
+  assert.equal(stale.status, 409)
+  assert.match((await stale.json() as any).error, /有了变化/)
+  assert.equal((await get('/api/discussions/' + id)).body.decision.choice, 'B')
+  // Without a version nothing is saved either.
+  assert.equal((await put(id, JSON.stringify({ choice: 'A', note: '' }))).status, 400)
+  // Changing the mind on what is shown now works, and keeps the earlier decision in the history.
+  assert.equal((await send('A', '', first.revision)).status, 200)
+  const history = (await readFile(join(directory, 'decisions.jsonl'), 'utf8')).trim().split('\n').map(line => JSON.parse(line))
+  assert.deepEqual(history.map(item => [item.choice, item.basis]), [['B', revision], ['A', first.revision]])
+  assert.equal((await readdir(directory)).includes('decision.lock'), false)
+})
+
+test('a decision saved before B13 is still read, and replaced only on the version that shows it', async t => {
+  const { id, directory, get, put } = await setup(t)
+  await writeFile(join(directory, 'decision.json'), JSON.stringify({ choice: 'A', note: '', decidedAt: '2026-12-22T00:00:00.000Z' }))
+  const { body } = await get('/api/discussions/' + id)
+  assert.deepEqual(body.decision, { choice: 'A', note: '', decidedAt: '2026-12-22T00:00:00.000Z' })
+  assert.equal((await put(id, JSON.stringify({ choice: 'B', note: '', revision: body.revision }))).status, 200)
+  assert.equal((await get('/api/discussions/' + id)).body.decision.choice, 'B')
+})
+
+test('a lock left by a writer that is still there refuses; one left long ago is taken over', async t => {
+  const { id, directory, get, decide } = await setup(t)
+  const lock = join(directory, 'decision.lock')
+  await writeFile(lock, '')
+  assert.equal((await decide(id, 'A')).status, 409)
+  assert.equal((await get('/api/discussions/' + id)).body.decision, undefined)
+  const { utimes } = await import('node:fs/promises')
+  await utimes(lock, new Date(Date.now() - 60_000), new Date(Date.now() - 60_000))
+  assert.equal((await decide(id, 'A')).status, 200)
+  assert.equal((await get('/api/discussions/' + id)).body.decision.choice, 'A')
+})
+
+test('an interrupted follow-up runs again only after its calls are reconciled', async t => {
+  const { state, launcher } = follow()
+  const { dir, id, directory, get, put, decide } = await setup(t, 'question', launcher)
+  state.dir = dir
+  await decide(id, 'A')
+  const { decidedAt } = (await get('/api/discussions/' + id)).body.decision
+  const confirm = (body: object) => put(id, JSON.stringify({ decidedAt, ...body }), undefined, 'run')
+  assert.equal((await confirm({ after: null })).status, 200)
+  await state.last
+  // The follow-up died while running: its record says running and nothing has changed for long.
+  const { run } = (await get('/api/discussions/' + id)).body.next
+  const file = join(dir, run.discussion, 'discussion.json')
+  await writeFile(file, (await readFile(file, 'utf8')).replace('"complete"', '"running"'))
+  const { utimes } = await import('node:fs/promises')
+  await utimes(file, new Date(Date.now() - 20 * 60_000), new Date(Date.now() - 20 * 60_000))
+  const interrupted = (await get('/api/discussions/' + id)).body.next.run
+  assert.equal(interrupted.status, 'interrupted')
+  const after = interrupted.confirmedAt
+  for (const reconciled of [undefined, { discussion: run.discussion }, { discussion: run.discussion, calls: -1 }, { discussion: run.discussion, calls: '0' },
+    { discussion: run.discussion, calls: 1.5 }, { discussion: 'other', calls: 2 }]) {
+    const refused = await confirm({ after, ...(reconciled ? { reconciled } : {}) })
+    assert.equal(refused.status, 409, JSON.stringify(reconciled))
+  }
+  assert.match((await (await confirm({ after })).json() as any).error, /核对/)
+  assert.equal(state.runs, 1, '"run again" alone starts nothing')
+  assert.equal((await confirm({ after, reconciled: { discussion: run.discussion, calls: 'unknown' } })).status, 200)
+  await state.last
+  assert.equal(state.runs, 2)
+  const saved = JSON.parse(await readFile(join(directory, 'next.json'), 'utf8'))
+  assert.deepEqual(saved.reconciled.map((item: any) => [item.discussion, item.calls]), [[run.discussion, 'unknown']])
+})
+
+test('the report is rebuilt from the record, with the decision, and an unscored review is not exported', async t => {
+  const { dir, id, directory, decide } = await setup(t)
+  const { rebuildReport } = await import('../src/ui.ts')
+  const written = await readFile(join(directory, 'report.md'), 'utf8')
+  assert.equal(await rebuildReport(dir, id), written)
+  await rm(join(directory, 'report.md'))
+  await decide(id, 'B', '先测量')
+  const rebuilt = await rebuildReport(dir, id)
+  assert.ok(rebuilt.startsWith(written))
+  assert.match(rebuilt, /## 你的决定\n\n采纳 B 的结论。记录于 .*\n\n备注：先测量/)
+  const review = await setup(t, 'review')
+  await assert.rejects(rebuildReport(review.dir, review.id), /还没有打分/)
 })

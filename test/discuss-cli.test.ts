@@ -81,6 +81,58 @@ test('an ordinary discussion prints its report, also when it ended partial', asy
   assert.match(ended.stdout, /A（mock-author-a）/)
 })
 
+test('the terminal shows the version the page shows, and decides on it once', async t => {
+  const { root, run } = await project(t, bound)
+  assert.equal((await run('--live', '要不要加缓存？')).code, 0)
+  const [id] = await readdir(join(root, '.bridge', 'discussions'))
+  const calls = async () => (await readFile(join(root, 'mock-author-a', 'calls.jsonl'), 'utf8')).trim().split('\n').length
+  const spent = await calls()
+  const shown = await run('--show', id!)
+  assert.equal(shown.code, 0, shown.stdout)
+  const seen = /^版本：([0-9a-f]{16})$/m.exec(shown.stdout)?.[1]
+  assert.ok(seen, shown.stdout)
+  assert.match(shown.stdout, /^- A：仍可接受$/m)
+  assert.match(shown.stdout, /还没有决定/)
+  // The page reads the same version from the same files.
+  const { readDiscussion } = await import('../src/ui.ts')
+  assert.equal((await readDiscussion(join(root, '.bridge', 'discussions'), id!)).revision, seen)
+
+  const decided = await run('--decide', id!, '--choice', 'B', '--note', '先测量', '--seen', seen!)
+  assert.equal(decided.code, 0, decided.stdout)
+  assert.match(decided.stdout, /^决定已记录。$/m)
+  assert.match(decided.stdout, /决定：采纳 B，备注：先测量/)
+  assert.match(decided.stdout, /下一步要发出的问题：/)
+  const again = await run('--decide', id!, '--choice', 'B', '--note', '先测量', '--seen', seen!)
+  assert.equal(again.code, 0)
+  assert.match(again.stdout, /已经记录过，没有重复登记/)
+  const stale = await run('--decide', id!, '--choice', 'A', '--seen', seen!)
+  assert.equal(stale.code, 1)
+  const history = (await readFile(join(root, '.bridge', 'discussions', id!, 'decisions.jsonl'), 'utf8')).trim().split('\n')
+  assert.equal(history.length, 1)
+  assert.equal((await run('--decide', id!, '--choice', 'A')).code, 2, 'a decision needs the version it was made on')
+
+  const exported = await run('--export', id!)
+  assert.equal(exported.code, 0)
+  assert.ok(exported.stdout.startsWith(await readFile(join(root, '.bridge', 'discussions', id!, 'report.md'), 'utf8')))
+  assert.match(exported.stdout, /## 你的决定/)
+  assert.equal(await calls(), spent, 'reading and deciding call nobody')
+  assert.equal((await run('--show', 'no-such-record')).code, 1)
+})
+
+test('an unscored review shows no authors in the terminal and is not exported', async t => {
+  const { root, run } = await project(t, bound)
+  assert.equal((await run('--live', '--review', 'material.txt', '审阅这段改动')).code, 0)
+  const [id] = await readdir(join(root, '.bridge', 'discussions'))
+  const shown = await run('--show', id!)
+  assert.equal(shown.code, 0)
+  assert.match(shown.stdout, /打分前不显示/)
+  assert.ok(!/mock-author|同意|空指针|越界|可以接受/.test(shown.stdout), shown.stdout)
+  const exported = await run('--export', id!)
+  assert.equal(exported.code, 1)
+  assert.equal(exported.stdout, '')
+  assert.equal((await run('--decide', id!, '--choice', 'A', '--seen', '0'.repeat(16))).code, 1)
+})
+
 test('the check shows what a statement must name, as a digest only, and an old statement asks nobody', async t => {
   // The statement format from before B09-01: version and time only.
   const { root, run } = await project(t, () => ({ version: '1.0.0', confirmedAt: new Date().toISOString() }))
