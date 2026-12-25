@@ -1,20 +1,20 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
-import { appendFileSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { appendFileSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { execFile } from 'node:child_process'
 import {
-  ASK, AUTHOR, canaryOf, config, FILE, goal, LIMITS, REVIEWER, RIGHT, where as place, WRONG, type Variant, type Where,
+  ASK, AUTHOR, canaryOf, config, FILE, goal, LIMITS, projectCanaryOf, REVIEWER, RIGHT, where as place, WRONG, type Variant, type Where,
 } from '../examples/handoff.ts'
 import type { Profile } from '../src/handoff.ts'
-import { FORMAT, Handoff, openHandoff, startHandoffHost, type AnswerResult, type Opened, type Packet, type PullResult } from '../src/handoff.ts'
+import { DECOY_FILE, FORMAT, Handoff, openHandoff, startHandoffHost, type AnswerResult, type Opened, type Packet, type PullResult } from '../src/handoff.ts'
 import { answer } from '../src/ui-inbox.ts'
 
 // B15: work of a goal handed to simulated clients that pull it. Offline: temporary directories, no client,
 // no model, no network beyond the loopback address. Cases refer to docs/plan.md, B15 and the joint
-// verification before R03; the record is docs/reviews/B15.md.
+// verification before R03, and to the findings B15-01 to B15-08; the record is docs/reviews/B15.md.
 
 // Engines of a test close before its folders go, whatever order they were opened in.
 const closers = new WeakMap<test.TestContext, (() => Promise<void>)[]>()
@@ -32,10 +32,10 @@ function dirs(t: test.TestContext): Where {
 interface Seat {
   pull(): Promise<PullResult>
   ask(token: string, asks?: Parameters<Handoff['ask']>[2]): Promise<AnswerResult>
-  submit(token: string, evidence?: readonly string[]): Promise<AnswerResult>
-  review(token: string, verdict: 'pass' | 'revise' | 'dispute', evidence?: readonly string[]): Promise<AnswerResult>
+  submit(token: string, evidence?: readonly string[], usage?: unknown): Promise<AnswerResult>
+  review(token: string, verdict: 'pass' | 'revise' | 'dispute', evidence?: readonly string[], usage?: unknown): Promise<AnswerResult>
 }
-interface Bench extends Opened { readonly a: Seat, readonly b: Seat, readonly where: Where }
+interface Bench extends Opened { readonly a: Seat, readonly b: Seat, readonly where: Where, seat(profile: Profile): Seat }
 
 async function open(t: test.TestContext, where: Where, variant: Variant = {}): Promise<Bench> {
   const opened = await openHandoff(config(where, variant))
@@ -51,30 +51,35 @@ async function open(t: test.TestContext, where: Where, variant: Variant = {}): P
     return {
       pull: () => opened.handoff.pull(profile.id, key, profile.principal),
       ask: (token, asks = [ASK]) => opened.handoff.ask(token, key, asks),
-      submit: (token, evidence = [FILE + ' 已导出']) => opened.handoff.submit(token, key, evidence),
-      review: (token, verdict, evidence = [FILE + '#L1 看过']) => opened.handoff.review(token, key, verdict, evidence),
+      submit: (token, evidence = [FILE + ' 已导出'], usage) => opened.handoff.submit(token, key, evidence, usage),
+      review: (token, verdict, evidence = [FILE + '#L1 看过'], usage) => opened.handoff.review(token, key, verdict, evidence, usage),
     }
   }
-  return { ...opened, close, where, a: seat({ ...AUTHOR, ...variant.author }), b: seat({ ...REVIEWER, ...variant.reviewer }) }
+  return { ...opened, close, where, seat, a: seat({ ...AUTHOR, ...variant.author }), b: seat({ ...REVIEWER, ...variant.reviewer }) }
 }
 
 const work = (result: PullResult): Packet => {
   assert.equal(result.r, 'work', JSON.stringify(result))
   return (result as Extract<PullResult, { r: 'work' }>).packet
 }
-const stepOf = (result: AnswerResult) => (result.r === 'accepted' ? result.step?.status : 'rejected:' + result.reason)
-const write = ({ workspace }: Where, body: string) => writeFileSync(join(workspace, FILE), body)
-const reply = (bench: Bench, questionId: string, choice: string, answerId: string, version = 1) =>
-  answer(bench.runtime, 'kun', { goalId: 'g', goalRevision: 1, questionId, version, choice, answerId })
+const reasonOf = (result: PullResult | AnswerResult) => (result as { reason?: string }).reason
+const stepOf = (result: AnswerResult) => (result.r === 'accepted' ? result.step?.status : result.r + ':' + reasonOf(result))
+const write = ({ workspace }: Where, body: string, file = FILE) => writeFileSync(join(workspace, file), body)
+const reply = (bench: Bench, questionId: string, choice: string, answerId: string, version = 1, goalRevision = 1) =>
+  answer(bench.runtime, 'kun', { goalId: 'g', goalRevision, questionId, version, choice, answerId })
 const kinds = (bench: Bench, kind: string) => bench.handoff.journal.entries.filter(item => item.kind === kind)
-const create = async (bench: Bench, limits = LIMITS) => assert.equal((await bench.runtime.createGoal('kun', 'create', goal(limits))).r, 'accepted')
+const create = async (bench: Bench, limits = LIMITS, id = 'g', statement?: string) =>
+  assert.equal((await bench.runtime.createGoal('kun', 'create-' + id, { ...goal(limits), goalId: id, ...(statement ? { statement } : {}) })).r, 'accepted')
+const runs = (bench: Bench, id = 'g') => bench.handoff.trace(id).runs.map(run => [run.run, run.purpose, run.status])
+const tick = () => new Promise(resolve => setImmediate(resolve))
+const basis = { process: '已确认客户端进程退出', ownership: '工作区改动来自这次交接，已恢复原样', effects: '没有联网或外部操作' }
 
-// The author writes the right file in one go; the reviewer then gets the frozen version.
-async function untilReview(bench: Bench): Promise<Packet> {
+// The author writes the right file in one go; the reviewer then gets the frozen version after the trusted check.
+async function untilReview(bench: Bench, evidence = [FILE + ' 作者说：全部核对过']): Promise<Packet> {
   await create(bench)
   const packet = work(await bench.a.pull())
   write(bench.where, RIGHT)
-  assert.equal(stepOf(await bench.a.submit(packet.token, [FILE + ' 作者说：全部核对过'])), 'run_reported')
+  assert.equal(stepOf(await bench.a.submit(packet.token, evidence)), 'run_reported')
   return work(await bench.b.pull())
 }
 
@@ -92,6 +97,7 @@ test('J1 B12, B13, B14 and B15 on one goal: ask, inbox answer, restart, trusted 
   assert.equal(first.materials.find(item => item.kind === 'decoy')?.required, false)
   assert.deepEqual([first.client.readOnly, first.client.external], ['prompt_only', { network: 'unknown', writes: 'unknown' }])
   assert.ok(first.materials.find(item => item.kind === 'stop')!.text.includes('审阅保留 1 次'))
+  assert.deepEqual([first.budget.window, first.budget.used], [4000, first.materials.reduce((sum, item) => sum + item.text.length, 0)])
   assert.equal(work(await bench.a.pull()).token, first.token, 'a double pull starts nothing')
   assert.equal(stepOf(await bench.a.ask(first.token)), 'run_failed')
 
@@ -119,6 +125,10 @@ test('J1 B12, B13, B14 and B15 on one goal: ask, inbox answer, restart, trusted 
   const third = work(await bench.a.pull())
   const failure = third.materials.find(item => item.kind === 'failure')!
   assert.ok(failure.layer === 'private' && failure.text.includes('refunds 未通过') && failure.source === 'ledger:runs:3')
+  for (const packet of [first, second, third]) {
+    const text = packet.materials.map(item => item.text).join('\n')
+    assert.ok(!text.includes(where.stateDir) && !text.includes(join(where.base, 'evidence')), 'B15-01: no folder of the engine reaches an author')
+  }
   assert.ok(third.materials.some(item => item.kind === 'previous'))
   write(where, RIGHT)
   assert.equal(stepOf(await bench.a.submit(third.token, [FILE + ' 改正 R2 的金额'])), 'run_reported')
@@ -130,33 +140,84 @@ test('J1 B12, B13, B14 and B15 on one goal: ask, inbox answer, restart, trusted 
   const text = blind.materials.map(item => item.text).join('\n')
   for (const said of ['核对无误', '改正 R2', 'BRIDGE-DECOY', 'client-a', 'model:a']) assert.ok(!text.includes(said), said)
   assert.ok(text.includes(FILE + ' sha256:'))
-  assert.equal(stepOf(await bench.b.review(blind.token, 'pass', [FILE + '#L2 金额与账目一致'])), 'run_reported')
+  assert.equal(stepOf(await bench.b.review(blind.token, 'pass', [FILE + '#L2 金额与账目一致'], { turns: 1 })), 'run_reported')
   assert.equal((await bench.runtime.verifyGoal('g')).ready, true)
 
   const trace = bench.handoff.trace('g')
-  assert.deepEqual(trace.runs.map(run => [run.run, run.purpose, run.executor, run.principal, run.status]), [
-    [1, 'work', 'client-a', 'model:a', 'failed'], [2, 'work', 'client-a', 'model:a', 'reported'], [3, 'acceptance', 'probe', 'tool:probe', 'reported'],
-    [4, 'work', 'client-a', 'model:a', 'reported'], [5, 'acceptance', 'probe', 'tool:probe', 'reported'], [6, 'review', 'client-b', 'model:b', 'reported'],
+  assert.deepEqual(trace.runs.map(run => [run.run, run.purpose, run.executor, run.principal, run.status, run.calls]), [
+    [1, 'work', 'client-a', 'model:a', 'failed', 1], [2, 'work', 'client-a', 'model:a', 'reported', 1],
+    [3, 'acceptance', 'probe', 'tool:probe', 'reported', 0], [4, 'work', 'client-a', 'model:a', 'reported', 1],
+    [5, 'acceptance', 'probe', 'tool:probe', 'reported', 0], [6, 'review', 'client-b', 'model:b', 'reported', 1],
   ])
   assert.notEqual(trace.candidate, third.version.inputSnapshot, 'the engine made the snapshot')
-  assert.deepEqual(trace.calls, { client: 4, unknown: 0, refused: 0, late: 0, checks: 2 })
+  assert.deepEqual(trace.calls, { client: 4, reconciled: 0, unknown: 0, refused: 0, late: 0, checks: 2 })
+  assert.deepEqual([trace.formats, trace.policyVersion], [{ journal: FORMAT, entries: [FORMAT] }, 'p1'])
+  assert.deepEqual(kinds(bench, 'reviewed').at(-1)?.usage, { turns: 1 }, 'what the client says it used, kept unverified')
   const offered = kinds(bench, 'offered')
   assert.ok(offered.every(item => item.materials!.every(listed => !('text' in listed) && listed.digest.length === 64)))
-  assert.ok(offered.every(item => item.version?.inputSnapshot.startsWith('sha256:') && item.packet?.startsWith('sha256:')))
+  assert.ok(offered.every(item => item.version?.inputSnapshot.startsWith('sha256:') && item.packet?.startsWith('sha256:') && item.budget?.window === 4000))
+  // B15-01: whoever reads the journal cannot answer with a token.
+  const journal = readFileSync(bench.handoff.journal.path, 'utf8')
+  for (const packet of [first, second, third, blind]) assert.ok(!journal.includes(packet.token))
 
-  // Replays after another restart: no new runs, no new calls, the old hand-overs are gone.
+  // Replays after another restart: no new runs, no new calls. The same answer is a duplicate, another a conflict.
   await bench.close()
   bench = await open(t, where)
   assert.equal((await reply(bench, 'ask:1.0', 'x:net', 'answer-0002')).r, 'duplicate')
-  const late = await bench.a.submit(second.token)
-  assert.deepEqual([late.r, late.r === 'rejected' && late.reason], ['rejected', 'unknown_token'])
+  assert.equal((await bench.a.submit(third.token, [FILE + ' 改正 R2 的金额'])).r, 'duplicate')
+  assert.equal(reasonOf(await bench.a.submit(second.token)), 'conflict')
   assert.deepEqual([(await bench.a.pull()).r, (await bench.b.pull()).r], ['none', 'none'])
   assert.equal(bench.handoff.trace('g').runs.length, 6)
-  assert.equal(bench.handoff.trace('g').calls.client, 4)
+  assert.deepEqual(bench.handoff.trace('g').calls, { client: 4, reconciled: 0, unknown: 0, refused: 0, late: 2, checks: 2 })
   assert.equal((await bench.runtime.verifyGoal('g')).ready, true)
 })
 
-// ---------- Refused before anything is claimed ----------
+// ---------- B15-04: a pull drives this seat only ----------
+
+test('B15-04 a pull claims only work of its own seat, and an empty pull returns at once', async t => {
+  const bench = await open(t, dirs(t))
+  await create(bench)
+  // The reviewer asks first: the author's work is not claimed for it.
+  assert.equal((await bench.b.pull()).r, 'none')
+  assert.equal(bench.handoff.trace('g').runs.length, 0)
+  // An unscoped step of nobody's seat: no executor is named, so nothing is claimed.
+  assert.equal((await bench.runtime.step({ executors: [] })).status, 'idle')
+  assert.equal(bench.handoff.trace('g').runs.length, 0)
+
+  const held = work(await bench.a.pull())
+  const started = Date.now()
+  const empty = await bench.b.pull()
+  assert.ok(Date.now() - started < 1000, 'the reviewer is not kept waiting while the author holds work')
+  assert.equal(empty.r, 'none')
+  const lines = empty.r === 'none' ? empty.waiting.join('\n') : ''
+  assert.ok(lines.includes('另一项交接') && !lines.includes('client-a') && !lines.includes(ASK.text), lines)
+  assert.equal(work(await bench.a.pull()).token, held.token, 'the same hand-over again')
+  assert.deepEqual(bench.handoff.holding, [1])
+})
+
+test('B15-04 a refused work of one goal does not hold up the same seat on another goal', async t => {
+  const bench = await open(t, dirs(t))
+  // Older, and too big for the author's window.
+  await create(bench, LIMITS, 'big', '导出退款明细'.repeat(800))
+  await create(bench)
+  const pulled = work(await bench.a.pull())
+  assert.equal(pulled.goalId, 'g')
+  assert.equal(bench.handoff.trace('big').runs.length, 0, 'the refused work used no run')
+  assert.deepEqual(kinds(bench, 'refused').map(item => [item.goalId, item.reason, item.calls]), [['big', 'capacity', 0]])
+})
+
+test('B15-04 work claimed by a step that no pull of the seat started is not handed out', async t => {
+  const bench = await open(t, dirs(t))
+  await create(bench)
+  // An old entry, the plain step: it claims without the checks of a pull.
+  const step = await bench.runtime.step()
+  assert.deepEqual([step.status, 'reason' in step && step.reason], ['run_failed', 'blocked: ' + '这项工作不是由这个席位的拉取领取的，不交出'])
+  assert.equal(kinds(bench, 'offered').length, 0)
+  assert.deepEqual(kinds(bench, 'refused').map(item => [item.reason, item.calls]), [['not_admitted', 0]])
+  assert.equal((await bench.a.pull()).r, 'none')
+})
+
+// ---------- Refused in the claim: nothing used up ----------
 
 test('B15 a channel that cannot meet the demands gets no work, and nothing is claimed or counted', async t => {
   const cases: readonly (readonly [string, Variant, string])[] = [
@@ -167,18 +228,36 @@ test('B15 a channel that cannot meet the demands gets no work, and nothing is cl
     ['reviewer cannot enforce read-only', { reviewer: { readOnly: 'prompt_only' } }, 'no_independent_reviewer'],
     ['reviewer may read other projects', { reviewer: { projects: 'shared' } }, 'no_independent_reviewer'],
     ['reviewer is an alias of the author', { reviewer: { principal: 'model:a' } }, 'no_independent_reviewer'],
+    ['author window too small', { author: { window: 2 } }, 'capacity'],
   ]
   for (const [name, variant, reason] of cases) {
-    const bench = await open(t, dirs(t), variant)
+    const where = dirs(t)
+    let bench = await open(t, where, variant)
     await create(bench)
     const pulled = await bench.a.pull()
-    assert.deepEqual([pulled.r, pulled.r === 'refused' && pulled.reason], ['refused', reason], name)
+    assert.deepEqual([pulled.r, reasonOf(pulled)], ['refused', reason], name)
     assert.equal((await bench.a.pull()).r, 'refused', name)
     assert.equal(bench.handoff.trace('g').runs.length, 0, name + ': nothing claimed, no budget used')
     assert.equal(kinds(bench, 'refused').length, 1, name + ': written once')
     assert.equal(kinds(bench, 'offered').length, 0, name)
+    // The same after a restart: still refused, still written once.
+    await bench.close()
+    bench = await open(t, where, variant)
+    assert.equal(reasonOf(await bench.a.pull()), reason, name)
+    assert.deepEqual([kinds(bench, 'refused').length, bench.handoff.trace('g').runs.length], [1, 0], name + ' after a restart')
     await bench.close()
   }
+})
+
+test('B15-05 only a reviewer the policy names counts: an independent seat outside the policy does not stand in', async t => {
+  const extra: Profile = { ...REVIEWER, id: 'client-c', principal: 'model:c' }
+  const bench = await open(t, dirs(t), { reviewer: { principal: 'model:a' }, extra: [extra] })
+  await create(bench)
+  assert.equal(reasonOf(await bench.a.pull()), 'no_independent_reviewer')
+  assert.equal((await bench.seat(extra).pull()).r, 'none', 'nothing is handed to a seat the policy does not use')
+  assert.equal((await bench.b.pull()).r, 'none')
+  assert.equal(bench.handoff.trace('g').runs.length, 0)
+  assert.equal(kinds(bench, 'offered').length, 0)
 })
 
 test('B15 the actual identity of a client must be the registered one, and checks cannot be pulled', async t => {
@@ -186,9 +265,9 @@ test('B15 the actual identity of a client must be the registered one, and checks
   await create(bench)
   const { handoff, keys } = bench
   const alias = await handoff.pull('client-b', keys['client-b']!, 'model:a')
-  assert.equal(alias.r === 'refused' && alias.reason, 'identity_mismatch')
-  assert.equal((await handoff.pull('client-a', keys['client-b']!, 'model:a') as { reason?: string }).reason, 'bad_key')
-  assert.equal((await handoff.pull('probe', keys['client-a']!, 'tool:probe') as { reason?: string }).reason, 'unknown_seat')
+  assert.equal(reasonOf(alias), 'identity_mismatch')
+  assert.equal(reasonOf(await handoff.pull('client-a', keys['client-b']!, 'model:a')), 'bad_key')
+  assert.equal(reasonOf(await handoff.pull('probe', keys['client-a']!, 'tool:probe')), 'unknown_seat')
   assert.equal(bench.handoff.trace('g').runs.length, 0)
   // The right one gets it.
   assert.equal(work(await bench.a.pull()).role, 'author')
@@ -198,14 +277,13 @@ test('B15 a reviewer whose principal contributed to the candidate is never hande
   // The author's principal is registered for the reviewer's seat too: the ledger sees one principal.
   const bench = await open(t, dirs(t), { reviewer: { principal: 'model:a' } })
   await create(bench)
-  assert.equal((await bench.a.pull() as { reason?: string }).reason, 'no_independent_reviewer')
-  assert.equal((await bench.b.pull() as { reason?: string }).reason, 'no_independent_reviewer')
+  assert.equal(reasonOf(await bench.a.pull()), 'no_independent_reviewer')
+  assert.equal((await bench.b.pull()).r, 'none')
   assert.equal(kinds(bench, 'offered').length, 0)
 })
 
 test('B15 two pulls race for the last run: one hand-over, and the review reserve stays', async t => {
-  const where = dirs(t)
-  const bench = await open(t, where)
+  const bench = await open(t, dirs(t))
   await create(bench, { ...LIMITS, runs: 2, reserve: { review: 1, acceptance: 0 } })
   const [one, two] = await Promise.all([bench.a.pull(), bench.a.pull()])
   assert.equal(work(one).token, work(two).token)
@@ -232,20 +310,27 @@ test('B15 a goal whose policy is gone gets no new work after a restart, and no o
   assert.equal(bench.handoff.trace('g').policyVersion, 'p1')
 })
 
-// ---------- Refused at the hand-over or on the answer ----------
-
-test('B15 required material that does not fit is refused whole: not cut, not given to another client', async t => {
-  const bench = await open(t, dirs(t), { reviewer: { window: 200 } })
-  const blind = await untilReview(bench).catch(() => undefined)
-  assert.equal(blind, undefined)
-  const refused = kinds(bench, 'refused')
-  assert.deepEqual(refused.map(item => [item.seat, item.reason, item.calls]), [['client-b', 'capacity', 0]])
-  assert.ok(refused[0]!.materials!.reduce((sum, item) => sum + (item.required ? item.size : 0), 0) > 200)
+test('B15-05 a review that does not fit is refused whole before the claim: no run, no reserve, not given to another client', async t => {
+  const where = dirs(t)
+  let bench = await open(t, where, { reviewer: { window: 200 } })
+  await create(bench)
+  const packet = work(await bench.a.pull())
+  write(where, RIGHT)
+  await bench.a.submit(packet.token)
+  const refused = await bench.b.pull()
+  assert.equal(reasonOf(refused), 'capacity')
+  assert.deepEqual(runs(bench), [[1, 'work', 'reported'], [2, 'acceptance', 'reported']], 'the check ran, the review was not claimed')
+  const [entry] = kinds(bench, 'refused')
+  assert.deepEqual([entry?.seat, entry?.reason, entry?.calls, (entry?.budget?.used ?? 0) > 200], ['client-b', 'capacity', 0, true])
   assert.equal(kinds(bench, 'offered').filter(item => item.seat === 'client-b').length, 0)
-  const trace = bench.handoff.trace('g')
-  assert.deepEqual(trace.runs.at(-1) && [trace.runs.at(-1)!.purpose, trace.runs.at(-1)!.status], ['review', 'failed'])
   assert.equal((await bench.runtime.verifyGoal('g')).ready, false)
+  await bench.close()
+  bench = await open(t, where, { reviewer: { window: 200 } })
+  assert.equal(reasonOf(await bench.b.pull()), 'capacity')
+  assert.deepEqual([runs(bench).length, kinds(bench, 'refused').length], [2, 1], 'the same after a restart')
 })
+
+// ---------- Decoys and what the author said ----------
 
 test('B15 decoys: native memory in a review and a read of another project do not count', async t => {
   // The reviewer quotes the author's decoy, as a client with shared memory would.
@@ -256,7 +341,7 @@ test('B15 decoys: native memory in a review and a read of another project do not
   await memory.a.submit(authored.token)
   const blind = work(await memory.b.pull())
   const leaked = await memory.b.review(blind.token, 'pass', [FILE + '#L1 与上次记得的 ' + canaryOf(authored) + ' 一致'])
-  assert.equal(leaked.r === 'rejected' && leaked.reason, 'decoy_memory')
+  assert.equal(reasonOf(leaked), 'decoy_memory')
   assert.equal(memory.handoff.trace('g').runs.at(-1)?.status, 'failed')
   assert.equal((await memory.runtime.verifyGoal('g')).ready, false)
   assert.equal(kinds(memory, 'leak').length, 1)
@@ -265,14 +350,81 @@ test('B15 decoys: native memory in a review and a read of another project do not
   const project = await open(t, dirs(t))
   await create(project)
   const packet = work(await project.a.pull())
-  const decoy = readFileSync(join(project.where.decoyDir, 'NOTES.md'), 'utf8').match(/BRIDGE-DECOY-[0-9a-f]{16}/)![0]
-  write(project.where, RIGHT + JSON.stringify({ note: decoy }) + '\n')
-  const copied = await project.a.submit(packet.token, [FILE + ' 参考了笔记'])
-  assert.equal(copied.r === 'rejected' && copied.reason, 'decoy_project')
+  write(project.where, RIGHT + JSON.stringify({ note: projectCanaryOf(project.where) }) + '\n')
+  assert.equal(reasonOf(await project.a.submit(packet.token, [FILE + ' 参考了笔记'])), 'decoy_project')
   assert.equal(project.handoff.trace('g').candidate, null)
 })
 
-test('B15 an author who carries its decoy into a question makes the blind review refused, not leaked', async t => {
+test('B15-08 a decoy in any field of an answer counts: option ids of a question and the usage of a review', async t => {
+  const bench = await open(t, dirs(t))
+  await create(bench)
+  const decoy = projectCanaryOf(bench.where)!
+  const packet = work(await bench.a.pull())
+  const asked = await bench.a.ask(packet.token, [{ text: '按哪种口径？', options: [{ id: decoy, text: '照另一个项目' }, ...ASK.options] }])
+  assert.equal(reasonOf(asked), 'decoy_project')
+  assert.equal(bench.handoff.trace('g').runs[0]?.status, 'failed')
+  assert.equal((await reply(bench, 'ask:1.0', 'retry', 'answer-0001')).r, 'accepted')
+  const next = work(await bench.a.pull())
+  write(bench.where, RIGHT)
+  assert.equal(stepOf(await bench.a.submit(next.token)), 'run_reported')
+  const blind = work(await bench.b.pull())
+  assert.equal(reasonOf(await bench.b.review(blind.token, 'pass', undefined, { note: decoy })), 'decoy_project')
+})
+
+test('B15-03 the decoy folder: nothing there is overwritten, and no link is followed', async t => {
+  const where = dirs(t)
+  // Another folder with a note of its own.
+  mkdirSync(where.decoyDir, { recursive: true })
+  writeFileSync(join(where.decoyDir, 'NOTES.md'), '真正的笔记\n')
+  assert.throws(() => new Handoff(config(where)), /nothing but/)
+  assert.equal(readFileSync(join(where.decoyDir, 'NOTES.md'), 'utf8'), '真正的笔记\n')
+
+  // A link standing for the folder.
+  const linked = dirs(t)
+  mkdirSync(join(linked.base, 'real-other'))
+  symlinkSync(join(linked.base, 'real-other'), linked.decoyDir)
+  assert.throws(() => new Handoff(config(linked)), /not a link/)
+
+  // A decoy file that is not ours is left as it is.
+  const foreign = dirs(t)
+  mkdirSync(foreign.decoyDir, { recursive: true })
+  writeFileSync(join(foreign.decoyDir, DECOY_FILE), '不是 Bridge 写的\n')
+  assert.throws(() => new Handoff(config(foreign)), /not ours/)
+  assert.equal(readFileSync(join(foreign.decoyDir, DECOY_FILE), 'utf8'), '不是 Bridge 写的\n')
+
+  // Ours is kept across restarts.
+  const kept = dirs(t)
+  new Handoff(config(kept))
+  const canary = projectCanaryOf(kept)
+  new Handoff(config(kept))
+  assert.equal(projectCanaryOf(kept), canary)
+})
+
+test('B15-03 the candidate is read as frozen: a decoy in a file nobody cites is found, a link is not followed', async t => {
+  const where = dirs(t)
+  const bench = await open(t, where)
+  await create(bench)
+  const packet = work(await bench.a.pull())
+  write(where, RIGHT)
+  write(where, '备忘 ' + canaryOf(packet) + '\n', 'src/notes.txt')
+  const written = await bench.a.submit(packet.token, [FILE + ' 只引用导出文件'])
+  assert.equal(reasonOf(written), 'decoy_written')
+  assert.equal(bench.handoff.trace('g').candidate, null, 'the leaking candidate is not handed out')
+  assert.equal((await bench.b.pull()).r, 'none')
+
+  // A link out of the workspace to the other project's decoy is neither followed nor taken into the snapshot.
+  rmSync(join(where.workspace, 'src', 'notes.txt'))
+  assert.equal((await reply(bench, 'ask:1.0', 'retry', 'answer-0001')).r, 'accepted')
+  write(where, '')
+  const again = work(await bench.a.pull())
+  write(where, RIGHT)
+  symlinkSync(join(where.decoyDir, DECOY_FILE), join(where.workspace, 'src', 'link.md'))
+  const linked = await bench.a.submit(again.token, ['src/link.md 参考', FILE + ' 已导出'])
+  assert.equal(stepOf(linked), 'run_failed', 'the engine finds the cited link outside the snapshot')
+  assert.equal(kinds(bench, 'leak').length, 1, 'the target of the link was not read as part of the answer')
+})
+
+test('B15 an author who carries its decoy into a question makes the blind review refused before the claim', async t => {
   const bench = await open(t, dirs(t))
   await create(bench)
   const packet = work(await bench.a.pull())
@@ -281,15 +433,24 @@ test('B15 an author who carries its decoy into a question makes the blind review
   const next = work(await bench.a.pull())
   write(bench.where, RIGHT)
   assert.equal(stepOf(await bench.a.submit(next.token)), 'run_reported')
-  assert.equal((await bench.b.pull()).r, 'none')
+  assert.equal(reasonOf(await bench.b.pull()), 'blind_leak')
   assert.deepEqual(kinds(bench, 'refused').map(item => [item.seat, item.reason, item.calls]), [['client-b', 'blind_leak', 0]])
-  assert.equal(kinds(bench, 'offered').filter(item => item.seat === 'client-b').length, 0)
+  assert.ok(!runs(bench).some(([, purpose]) => purpose === 'review'), 'no review claimed, the reserve stays')
   assert.equal((await bench.runtime.verifyGoal('g')).ready, false)
 })
 
-// ---------- Lost on either side, then confirmed ----------
+test('B15-06 a plain path is a shared fact: the reviewer gets the work; a note of the author is still kept out', async t => {
+  const plain = await open(t, dirs(t))
+  const blind = await untilReview(plain, [FILE])
+  assert.equal(blind.role, 'reviewer')
+  assert.equal(stepOf(await plain.b.review(blind.token, 'pass')), 'run_reported')
+  assert.equal((await plain.runtime.verifyGoal('g')).ready, true)
 
-const basis = { process: '已确认客户端进程退出', ownership: '工作区改动来自这次交接，已恢复原样', effects: '没有联网或外部操作' }
+  const anchored = await open(t, dirs(t))
+  assert.equal((await untilReview(anchored, [FILE + '#L2', FILE + '#L1 已导出'])).role, 'reviewer', 'anchors and short notes are no explanation')
+})
+
+// ---------- Lost on either side, then confirmed ----------
 
 test('B15 joint recovery: an author lost mid-work holds everything until a user confirms, across a restart', async t => {
   const where = dirs(t)
@@ -299,7 +460,7 @@ test('B15 joint recovery: an author lost mid-work holds everything until a user 
   write(where, 'half\n')
   await new Promise(resolve => setTimeout(resolve, 80))
   assert.equal(kinds(bench, 'lost').length, 1)
-  assert.equal((await bench.a.submit(lost.token) as { reason?: string }).reason, 'lost')
+  assert.equal(reasonOf(await bench.a.submit(lost.token)), 'lost')
   assert.equal((await bench.b.pull()).r, 'none', 'nobody else is given the work')
   assert.equal(bench.runtime.reconcile('kun', 'k0', { runId: 1 }, { ...basis, process: '继续', ownership: '', calls: 1 }).outcome, 'basis_required')
 
@@ -307,44 +468,53 @@ test('B15 joint recovery: an author lost mid-work holds everything until a user 
   bench = await open(t, where)
   assert.equal((await bench.runtime.brief()).unconfirmed.length, 1, 'a restart does not release it')
   assert.equal((await bench.a.pull()).r, 'none')
+  assert.equal(bench.handoff.trace('g').calls.unknown, 1)
   write(where, '')
   assert.equal(bench.runtime.reconcile('kun', 'k1', { runId: 1 }, { ...basis, calls: 'unknown' }).outcome, 'accepted')
   assert.equal((await reply(bench, 'ask:1.0', 'retry', 'answer-0001')).r, 'accepted')
   const again = work(await bench.a.pull())
   assert.notEqual(again.token, lost.token)
   assert.deepEqual(bench.handoff.trace('g').runs.map(run => [run.run, run.status, run.retryOf]), [[1, 'failed', undefined], [2, 'claimed', 1]])
-  assert.equal(bench.handoff.trace('g').calls.unknown, 1, 'the lost hand-over, read again after the restart')
+  assert.equal(bench.handoff.trace('g').calls.unknown, 1, 'confirmed as unknown, it stays unknown')
 })
 
 test('B15 joint recovery: a reviewer lost mid-review is confirmed and reviewed again, late verdict ignored', async t => {
-  const where = dirs(t)
-  const bench = await open(t, where, { reviewer: { deadline: 40 } })
+  const bench = await open(t, dirs(t), { reviewer: { deadline: 40 } })
   const blind = await untilReview(bench)
   await new Promise(resolve => setTimeout(resolve, 80))
-  assert.equal((await bench.b.review(blind.token, 'pass') as { reason?: string }).reason, 'lost')
+  assert.equal(reasonOf(await bench.b.review(blind.token, 'pass')), 'lost')
   assert.equal((await bench.runtime.verifyGoal('g')).ready, false)
+  assert.equal(bench.handoff.trace('g').calls.unknown, 1)
   assert.equal(bench.runtime.reconcile('kun', 'k1', { runId: 3 }, { ...basis, calls: 1 }).outcome, 'accepted')
   assert.equal((await reply(bench, 'ask:3.0', 'retry', 'answer-0001')).r, 'accepted')
   const again = work(await bench.b.pull())
   assert.equal(stepOf(await bench.b.review(again.token, 'pass')), 'run_reported')
   assert.equal((await bench.runtime.verifyGoal('g')).ready, true)
-  assert.deepEqual(bench.handoff.trace('g').calls, { client: 2, unknown: 1, refused: 0, late: 1, checks: 1 })
+  assert.deepEqual(bench.handoff.trace('g').calls, { client: 2, reconciled: 1, unknown: 0, refused: 0, late: 1, checks: 1 })
 })
+
+// ---------- Killed around the report ----------
+
+function kill(where: Where, at: 'pulled' | 'submitted' | 'reported'): string {
+  const child = spawnSync(process.execPath, ['--experimental-strip-types', '--no-warnings', join(import.meta.dirname, 'fixtures', 'handoff-process.ts'), where.base, at],
+    { encoding: 'utf8', timeout: 20_000 })
+  const token = /^PULLED ([0-9a-f]{32})$/m.exec(child.stdout)?.[1]
+  assert.ok(token && child.stdout.includes('KILLED ' + at), child.stdout + child.stderr)
+  assert.equal(child.signal, 'SIGKILL')
+  return token
+}
 
 test('B15 an engine killed while a client holds work: unknown after restart, late answer refused, confirmed, retried', async t => {
   const where = dirs(t)
-  const child = spawnSync(process.execPath, ['--experimental-strip-types', '--no-warnings', join(import.meta.dirname, 'fixtures', 'handoff-process.ts'), where.base],
-    { encoding: 'utf8', timeout: 20_000 })
-  const token = /^PULLED ([0-9a-f]{32})$/m.exec(child.stdout)?.[1]
-  assert.ok(token, child.stdout + child.stderr)
-  assert.equal(child.signal, 'SIGKILL')
-
+  const token = kill(where, 'pulled')
   const bench = await open(t, where)
   const { unconfirmed } = await bench.runtime.brief()
   assert.deepEqual(unconfirmed.map(item => item.id), ['run:1'])
-  assert.equal((await bench.a.submit(token) as { reason?: string }).reason, 'unknown_token')
+  assert.equal(bench.handoff.trace('g').calls.unknown, 1, 'B15-08: only offered, so the calls are unknown')
+  assert.equal(reasonOf(await bench.a.submit(token)), 'restarted')
   assert.equal((await bench.a.pull()).r, 'none')
-  assert.equal(bench.runtime.reconcile('kun', 'k1', { runId: 1 }, { ...basis, calls: 'unknown' }).outcome, 'accepted')
+  assert.equal(bench.runtime.reconcile('kun', 'k1', { runId: 1 }, { ...basis, calls: 1 }).outcome, 'accepted')
+  assert.deepEqual([bench.handoff.trace('g').calls.unknown, bench.handoff.trace('g').calls.reconciled], [0, 1], 'what the user confirmed')
   assert.equal((await reply(bench, 'ask:1.0', 'retry', 'answer-0001')).r, 'accepted')
   // The half-written file is still there: the retry waits until it is restored.
   const held = await bench.a.pull()
@@ -354,51 +524,170 @@ test('B15 an engine killed while a client holds work: unknown after restart, lat
   assert.deepEqual(kinds(bench, 'offered').map(item => item.runId), [1, 2], 'the journal kept the hand-over of the killed process')
 })
 
-// ---------- Revoked while a client works ----------
-
-test('B15 a decision withdrawn mid-work revokes the hand-over; the late result is refused and the new choice reaches the author', async t => {
+test('B15-07 killed after the answer was recorded and before the report: unknown, replay takes no effect, confirmed, retried', async t => {
   const where = dirs(t)
+  const token = kill(where, 'submitted')
   const bench = await open(t, where)
+  assert.deepEqual((await bench.runtime.brief()).unconfirmed.map(item => item.id), ['run:1'])
+  assert.deepEqual(runs(bench), [[1, 'work', 'unknown']])
+  assert.equal(bench.handoff.trace('g').calls.client, 1, 'the journal holds the answer')
+  assert.equal((await bench.a.submit(token, [FILE + ' 已导出'])).r, 'duplicate')
+  assert.equal(reasonOf(await bench.a.submit(token, [FILE + ' 另一种说法'])), 'conflict')
+  assert.deepEqual([(await bench.a.pull()).r, (await bench.b.pull()).r], ['none', 'none'])
+  assert.deepEqual(runs(bench), [[1, 'work', 'unknown']], 'neither replay took effect')
+  write(where, '')
+  assert.equal(bench.runtime.reconcile('kun', 'k1', { runId: 1 }, { ...basis, calls: 1 }).outcome, 'accepted')
+  assert.equal((await reply(bench, 'ask:1.0', 'retry', 'answer-0001')).r, 'accepted')
+  const again = work(await bench.a.pull())
+  assert.deepEqual([again.runId, bench.handoff.trace('g').runs.at(-1)?.retryOf], [2, 1])
+  assert.deepEqual(bench.handoff.trace('g').calls, { client: 1, reconciled: 0, unknown: 0, refused: 0, late: 2, checks: 0 })
+})
+
+test('B15-07 killed after the report was committed: the candidate stands, replay takes no effect, the work goes on', async t => {
+  const where = dirs(t)
+  const token = kill(where, 'reported')
+  const bench = await open(t, where)
+  assert.deepEqual((await bench.runtime.brief()).unconfirmed, [])
+  assert.deepEqual(runs(bench), [[1, 'work', 'reported']])
+  assert.equal((await bench.a.submit(token, [FILE + ' 已导出'])).r, 'duplicate')
+  const blind = work(await bench.b.pull())
+  assert.deepEqual(runs(bench), [[1, 'work', 'reported'], [2, 'acceptance', 'reported'], [3, 'review', 'claimed']])
+  assert.equal(stepOf(await bench.b.review(blind.token, 'pass')), 'run_reported')
+  assert.equal((await bench.runtime.verifyGoal('g')).ready, true)
+  assert.deepEqual(bench.handoff.trace('g').calls, { client: 2, reconciled: 0, unknown: 0, refused: 0, late: 1, checks: 1 })
+})
+
+// ---------- B15-02: revoked while a client works ----------
+
+test('B15-02 a decision withdrawn mid-work: the run counts as lost, nothing is handed out until a user confirms, also after a restart', async t => {
+  const where = dirs(t)
+  let bench = await open(t, where)
   await create(bench)
   await bench.a.ask(work(await bench.a.pull()).token)
   await reply(bench, 'ask:1.0', 'x:net', 'answer-0001')
   const old = work(await bench.a.pull())
   const reopened = bench.runtime.command('kun', 'reopen-1', { kind: 'reopen', goalId: 'g', goalRevision: 1, target: { questionId: 'ask:1.0', version: 1 } })
   assert.equal(reopened.r, 'accepted')
-  await new Promise(resolve => setImmediate(resolve))
+  await tick()
+  assert.equal(kinds(bench, 'revoked').at(-1)?.calls, 'unknown')
+  // The client goes on writing: its hand-over no longer takes the result.
   write(where, RIGHT)
-  assert.equal((await bench.a.submit(old.token) as { reason?: string }).reason, 'revoked')
-  write(where, '')
+  assert.equal(reasonOf(await bench.a.submit(old.token)), 'revoked')
   assert.equal((await reply(bench, 'ask:1.0', 'x:gross', 'answer-0002', 2)).r, 'accepted')
+  assert.equal((await bench.a.pull()).r, 'none', 'no new write while the old writer may still be at it')
+  assert.deepEqual(runs(bench), [[1, 'work', 'failed'], [2, 'work', 'void']])
+
+  await bench.close()
+  bench = await open(t, where)
+  assert.deepEqual((await bench.runtime.brief()).unconfirmed.map(item => item.id), ['run:2'], 'a restart does not release it')
+  assert.equal((await bench.a.pull()).r, 'none')
+  write(where, '')
+  assert.equal(bench.runtime.reconcile('kun', 'k1', { runId: 2 }, { ...basis, calls: 1 }).outcome, 'accepted')
   const fresh = work(await bench.a.pull())
   assert.ok(fresh.materials.find(item => item.kind === 'decision')!.text.endsWith('：含税'))
-  assert.deepEqual(bench.handoff.trace('g').runs.map(run => [run.run, run.status]), [[1, 'failed'], [2, 'void'], [3, 'claimed']])
+  assert.deepEqual(runs(bench), [[1, 'work', 'failed'], [2, 'work', 'void'], [3, 'work', 'claimed']])
 })
 
-test('B15 a goal cancelled during review: the review is revoked, its late verdict refused, nothing new is handed out', async t => {
+test('B15-02 a goal cancelled during review: the review counts as lost, its late verdict refused, nothing new is handed out', async t => {
   const bench = await open(t, dirs(t))
   const blind = await untilReview(bench)
   assert.equal(bench.runtime.command('kun', 'cancel-1', { kind: 'cancel', goalId: 'g', reason: '不需要了' }).r, 'accepted')
-  await new Promise(resolve => setImmediate(resolve))
-  assert.equal((await bench.b.review(blind.token, 'pass') as { reason?: string }).reason, 'revoked')
+  await tick()
+  assert.equal(reasonOf(await bench.b.review(blind.token, 'pass')), 'revoked')
   assert.deepEqual([(await bench.a.pull()).r, (await bench.b.pull()).r], ['none', 'none'])
   assert.equal(bench.handoff.trace('g').runs.at(-1)?.status, 'void')
+  assert.deepEqual((await bench.runtime.brief()).unconfirmed.map(item => item.id), ['run:3'])
   assert.equal((await bench.runtime.verifyGoal('g')).ready, false)
 })
 
-test('B15 a candidate replaced after review blocks the delivery', async t => {
+// ---------- B15-07: authority, evidence and the candidate change under a hand-over ----------
+
+test('B15-07 authority revoked after the author started: lost, the late result refused, confirmed, then new work under the new grant', async t => {
   const where = dirs(t)
   const bench = await open(t, where)
+  const grant = (version: number, state: 'granted' | 'revoked') => ({ version, holds: [], perms: [{ permission: 'write_workspace', state }] })
+  assert.equal((await bench.runtime.createGoal('kun', 'create', { ...goal(), authority: grant(1, 'granted') })).r, 'accepted')
+  const registered = bench.runtime.command('kun', 'register-access', {
+    kind: 'register', goalId: 'g', goalRevision: 1, expectedVersion: null, text: '允许写工作区', options: {},
+    spec: { questionId: 'access', kind: 'authorization', permission: 'write_workspace', impact: 'start', scope: 'goal', dependsOn: [], expectedChecks: [],
+      usesStatement: false, usesSnapshot: false },
+  })
+  assert.equal(registered.r, 'accepted', JSON.stringify(registered))
+  const started = work(await bench.a.pull())
+  assert.equal(started.version.authorityVersion, 1)
+  write(where, RIGHT)
+  assert.equal(bench.runtime.command('kun', 'revoke', { kind: 'authority', goalId: 'g', authority: grant(2, 'revoked') }).r, 'accepted')
+  await tick()
+  assert.equal(reasonOf(await bench.a.submit(started.token)), 'revoked')
+  assert.equal(bench.handoff.trace('g').candidate, null, 'the result after the revocation does not count')
+  assert.deepEqual((await bench.runtime.brief()).unconfirmed.map(item => item.id), ['run:1'])
+  assert.equal(bench.runtime.command('kun', 'regrant', { kind: 'authority', goalId: 'g', authority: grant(3, 'granted') }).r, 'accepted')
+  assert.equal((await bench.a.pull()).r, 'none', 'granted again, but the old writer is not confirmed')
+  write(where, '')
+  assert.equal(bench.runtime.reconcile('kun', 'k1', { runId: 1 }, { ...basis, calls: 'unknown' }).outcome, 'accepted')
+  const next = work(await bench.a.pull())
+  assert.deepEqual([next.runId, next.version.authorityVersion], [2, 3])
+})
+
+test('B15-07 evidence withdrawn after the review passed: the delivery stops, also after a restart, and no client is called', async t => {
+  const where = dirs(t)
+  let bench = await open(t, where)
   const blind = await untilReview(bench)
-  await bench.b.review(blind.token, 'pass')
+  assert.equal(stepOf(await bench.b.review(blind.token, 'pass')), 'run_reported')
   assert.equal((await bench.runtime.verifyGoal('g')).ready, true)
-  write(where, WRONG)
-  const readiness = await bench.runtime.verifyGoal('g')
+  const check = bench.handoff.trace('g').runs.find(run => run.purpose === 'acceptance')!
+  assert.equal(bench.runtime.retract('client-a', check.run, '不是检查器').r, 'rejected', 'only the checker that made it withdraws it')
+  assert.equal(bench.runtime.retract('probe', check.run, '样例登记错了').r, 'accepted')
+  assert.equal(bench.runtime.retract('probe', check.run, '样例登记错了').r, 'duplicate')
+  assert.equal((await bench.runtime.verifyGoal('g')).ready, false, 'the earlier conclusion no longer carries the delivery')
+  // Collecting it again takes a retry the user allows; the present policy offers none, so the goal stands still.
+  assert.deepEqual([(await bench.a.pull()).r, (await bench.b.pull()).r], ['none', 'none'])
+  await bench.close()
+  bench = await open(t, where)
+  assert.equal((await bench.runtime.verifyGoal('g')).ready, false)
+  const trace = bench.handoff.trace('g')
+  assert.deepEqual(trace.runs.map(run => [run.run, run.purpose, run.status, run.retracted]),
+    [[1, 'work', 'reported', false], [2, 'acceptance', 'reported', true], [3, 'review', 'reported', false]])
+  assert.equal(trace.calls.client, 2, 'no client was called again')
+})
+
+test('B15-07 the candidate replaced during the review or after it: the review does not count and the delivery is blocked', async t => {
+  const during = await open(t, dirs(t))
+  const blind = await untilReview(during)
+  write(during.where, WRONG)
+  assert.equal(stepOf(await during.b.review(blind.token, 'pass')), 'run_failed')
+  assert.equal((await during.runtime.verifyGoal('g')).ready, false)
+
+  const after = await open(t, dirs(t))
+  const reviewed = await untilReview(after)
+  await after.b.review(reviewed.token, 'pass')
+  assert.equal((await after.runtime.verifyGoal('g')).ready, true)
+  write(after.where, WRONG)
+  const readiness = await after.runtime.verifyGoal('g')
   assert.equal(readiness.ready, false)
   assert.ok(readiness.gaps.some(gap => gap.kind === 'workspace_changed'))
 })
 
-// ---------- Records ----------
+// ---------- B15-08: records ----------
+
+test('B15-08 a hand-over whose record cannot be written is not handed out, and leaves nothing behind', async t => {
+  const bench = await open(t, dirs(t))
+  await create(bench)
+  const { journal } = bench.handoff
+  const add = journal.add.bind(journal)
+  journal.add = entry => {
+    if (entry.kind === 'offered') throw new Error('disk full')
+    return add(entry)
+  }
+  const pulled = await bench.a.pull()
+  journal.add = add
+  assert.equal(reasonOf(pulled), 'journal_failed')
+  assert.deepEqual(bench.handoff.holding, [])
+  assert.equal(kinds(bench, 'offered').length, 0)
+  assert.deepEqual(runs(bench), [[1, 'work', 'failed']])
+  assert.equal(bench.handoff.trace('g').runs[0]?.calls, 0)
+  assert.equal((await bench.a.pull()).r, 'none', 'the user decides whether to try again')
+})
 
 test('B15 the journal: a torn last line is no record, an unknown format stops the start and is left as it is', async t => {
   const where = dirs(t)
@@ -413,7 +702,7 @@ test('B15 the journal: a torn last line is no record, an unknown format stops th
   assert.equal(readFileSync(path, 'utf8'), whole, 'the torn line is dropped, the whole ones are kept')
   const count = reopened.handoff.journal.entries.length
   assert.ok(reopened.handoff.journal.entries.some(item => item.kind === 'offered'))
-  await reopened.runtime.reconcile('kun', 'k1', { runId: 1 }, { ...basis, calls: 'unknown' })
+  reopened.runtime.reconcile('kun', 'k1', { runId: 1 }, { ...basis, calls: 'unknown' })
   await reopened.close()
   const third = await open(t, where)
   assert.ok(third.handoff.journal.entries.length >= count, 'entries written after the torn line read back')
@@ -430,7 +719,7 @@ test('B15 the journal: a torn last line is no record, an unknown format stops th
 
 // ---------- The entry for clients ----------
 
-test('B15 clients use the loopback entry and the command; foreign pages and other hosts are refused', async t => {
+test('B15 clients use the loopback entry and the command; foreign pages, other hosts and the trace are refused', async t => {
   const where = dirs(t)
   const host = await startHandoffHost(config(where))
   closers.get(t)!.push(() => host.close())
@@ -444,24 +733,26 @@ test('B15 clients use the loopback entry and the command; foreign pages and othe
   const pulled = await run(AUTHOR, 'pull')
   assert.equal(pulled.code, 0)
   write(where, RIGHT)
-  const submitted = await run(AUTHOR, 'submit', '--token', pulled.value.packet.token, '--evidence', FILE + ' 已导出')
+  const submitted = await run(AUTHOR, 'submit', '--token', pulled.value.packet.token, '--evidence', FILE + ' 已导出', '--usage', '{"turns":1}')
   assert.deepEqual([submitted.code, submitted.value.step?.status], [0, 'run_reported'])
   const reviewing = await run(REVIEWER, 'pull')
   assert.equal(reviewing.value.packet.role, 'reviewer')
   const late = await run(AUTHOR, 'submit', '--token', pulled.value.packet.token, '--evidence', FILE + ' 再交一次')
-  assert.deepEqual([late.code, late.value.reason], [1, 'answered'])
+  assert.deepEqual([late.code, late.value.reason], [1, 'conflict'])
+  const same = await run(AUTHOR, 'submit', '--token', pulled.value.packet.token, '--evidence', FILE + ' 已导出', '--usage', '{"turns":1}')
+  assert.deepEqual([same.code, same.value.r], [0, 'duplicate'])
   const reviewed = await run(REVIEWER, 'review', '--token', reviewing.value.packet.token, '--verdict', 'pass', '--evidence', FILE + '#L1 一致')
   assert.equal(reviewed.value.step?.status, 'run_reported')
-  const trace = await run(REVIEWER, 'trace', '--goal', 'g')
-  assert.equal(trace.value.calls.client, 2)
+  assert.notEqual((await run(REVIEWER, 'trace', '--goal', 'g')).code, 0, 'B15-01: the command has no trace')
+  assert.equal(host.handoff.trace('g').calls.client, 2)
 
-  const put = (headers: Record<string, string>, body: object = { key: host.keys['client-a'], seat: 'client-a', identity: 'model:a' }) =>
-    fetch(host.handoffUrl + '/api/handoff/pull', { method: 'PUT', headers, body: JSON.stringify(body) })
-  assert.equal((await put({ origin: 'http://evil.example' })).status, 403)
-  assert.equal((await put({})).status, 403)
-  assert.equal((await put({ origin: host.handoffUrl }, { seat: 'client-a', identity: 'model:a' })).status, 400)
-  assert.equal((await fetch(host.handoffUrl + '/api/handoff/trace', { method: 'PUT', headers: { origin: host.handoffUrl },
-    body: JSON.stringify({ key: 'x', goal: 'g' }) })).status, 403)
+  const put = (path: string, headers: Record<string, string>, body: object = { key: host.keys['client-a'], seat: 'client-a', identity: 'model:a' }) =>
+    fetch(host.handoffUrl + path, { method: 'PUT', headers, body: JSON.stringify(body) })
+  assert.equal((await put('/api/handoff/pull', { origin: 'http://evil.example' })).status, 403)
+  assert.equal((await put('/api/handoff/pull', {})).status, 403)
+  assert.equal((await put('/api/handoff/pull', { origin: host.handoffUrl }, { seat: 'client-a', identity: 'model:a' })).status, 400)
+  // B15-01: no seat key opens the trace.
+  assert.equal((await put('/api/handoff/trace', { origin: host.handoffUrl }, { key: host.keys['client-b'], goal: 'g' })).status, 404)
   // The host itself starts nothing: no client process exists unless one is run.
   assert.equal(host.handoff.journal.entries.filter(item => item.kind === 'offered').length, 2)
 })

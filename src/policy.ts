@@ -7,6 +7,9 @@ import { DISPUTED, type Ask, type Ended, type Intent, type Proposal, type Run, t
 export interface Policy {
   next(view: View): readonly Proposal[]
   ask(ended: Ended): readonly Ask[]
+  // The executors it proposes for independent review. Lets a hand-over check, before an author starts, that one of
+  // them is still able to take the review. A policy without it names nobody.
+  readonly reviewers?: readonly string[]
 }
 export interface Seats {
   readonly author: string
@@ -15,7 +18,7 @@ export interface Seats {
 }
 
 export function createPolicy(seats: Seats): Policy {
-  return { next: view => next(seats, view), ask }
+  return { next: view => next(seats, view), ask, reviewers: Object.freeze([seats.reviewer]) }
 }
 
 const FAILURES = {

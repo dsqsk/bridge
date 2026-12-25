@@ -146,6 +146,19 @@ export interface EngineBrief {
   readonly failure?: string
 }
 
+// What one step may start, for executors that take work only when they ask for it (B15). Without a scope a
+// step takes the oldest work of anyone, tickets included.
+export interface Scope {
+  // Executors whose work of a goal may be claimed. Registered checkers of the project may always run: they are
+  // trusted programs and other work may wait for them. Tickets are never started.
+  readonly executors: readonly string[]
+  // Judges what the executor would get, inside the transaction of the claim. A reason refuses the claim, which is
+  // rolled back: no run, no count, no reserve. The step then goes on to other work.
+  readonly admit?: (work: Work, claim: Claim) => string | undefined
+}
+// What the ledger holds, for a host that may see all of it. Reads only.
+export type Records = Pick<Ledger, 'goal' | 'goals' | 'runs' | 'intents' | 'events' | 'decisions' | 'independentReviewers'>
+
 export type Step =
   | { readonly status: 'idle' }
   | { readonly status: 'accepted', readonly assignmentId: string } & Stored
@@ -353,6 +366,34 @@ export class Runtime {
     return { outcome: result.r }
   }
 
+  // A registered checker withdraws what it observed in a run, for example because its sample turned out to be
+  // wrong. The goal no longer rests on it; whatever it carried has to be shown again.
+  retract(checkerId: string, runId: number, reason: string): RunResult | { readonly r: 'rejected', readonly reason: 'unknown_run' | 'not_the_checker' } {
+    const ledger = this.#project()
+    const run = ledger.goals().flatMap(goalId => ledger.runs(goalId)).find(item => item.id === runId)
+    if (!run) return { r: 'rejected', reason: 'unknown_run' }
+    if (!this.#fields.checkers.has(checkerId) || run.executor !== checkerId) return { r: 'rejected', reason: 'not_the_checker' }
+    const result = ledger.retract(runId, redact(reason))
+    if (result.r === 'accepted') {
+      this.#signal(result.outcome)
+      this.#changed()
+    }
+    return result
+  }
+
+  // Everything the ledger holds, read only, for a trusted host. Executors never get it.
+  records(): Records {
+    const ledger = this.#project()
+    const read = <K extends keyof Records>(name: K) => ((...args: never[]) => {
+      this.#open()
+      return (ledger[name] as (...values: never[]) => unknown).apply(ledger, args)
+    }) as unknown as Records[K]
+    return Object.freeze({
+      goal: read('goal'), goals: read('goals'), runs: read('runs'), intents: read('intents'), events: read('events'),
+      decisions: read('decisions'), independentReviewers: read('independentReviewers'),
+    })
+  }
+
   read(taskId: string): Stored | undefined {
     this.#open()
     return this.#store.read(taskId)
@@ -377,9 +418,14 @@ export class Runtime {
 
   // Claim and run the oldest work that can start, of a ticket or of a goal in turn. Returns idle
   // when there is none. Concurrent calls queue up behind each other.
-  step(): Promise<Step> {
+  step(scope?: Scope): Promise<Step> {
     this.#open()
-    return this.#enqueue(() => this.#step())
+    return this.#enqueue(() => (scope === undefined ? this.#step() : this.#scopedStep(scope)))
+  }
+
+  // Only work of goals, and only what the scope allows. Tickets keep their turn for unscoped steps.
+  async #scopedStep(scope: Scope): Promise<Step> {
+    return await this.#goalStep(scope) ?? { status: 'idle' }
   }
 
   #enqueue<T>(body: () => Promise<T>): Promise<T> {
@@ -672,19 +718,35 @@ export class Runtime {
 
   // ---------- Goals ----------
 
-  async #goalStep(): Promise<Step | undefined> {
+  async #goalStep(scope?: Scope): Promise<Step | undefined> {
     this.#open()
     const ledger = this.#ledger
     if (!ledger) return undefined
     ledger.settle().forEach(outcome => this.#signal(outcome))
     for (const item of ledger.ready()) {
+      const checker = this.#fields.checkers.has(item.executor)
+      if (scope && !checker && !scope.executors.includes(item.executor)) continue
       if (!this.#supports(item) || await this.#misses(item)) continue
       this.#open()
       // Judged again as a whole: the user may have changed something while the files were read.
-      const claim = ledger.claim(this.#owner, item.executor, item.intentId)
+      const claim = scope?.admit && !checker ? this.#admitted(ledger, item, scope.admit) : ledger.claim(this.#owner, item.executor, item.intentId)
       if (claim) return await this.#runClaim(ledger, claim)
     }
     return undefined
+  }
+
+  // Claims the work only if the scope admits what its executor would be given. A refusal rolls the claim back.
+  #admitted(ledger: Ledger, item: Ready, admit: NonNullable<Scope['admit']>): Claim | undefined {
+    try {
+      return this.#fields.database.atomic(() => {
+        const claim = ledger.claim(this.#owner, item.executor, item.intentId)
+        if (claim && admit(this.#workFor(ledger, claim), claim) !== undefined) throw REFUSED
+        return claim
+      })
+    } catch (error) {
+      if (error === REFUSED) return undefined
+      throw error
+    }
   }
 
   // Whether the workspace is not the one this work starts from. Work without access does not care.
@@ -1006,6 +1068,8 @@ function openLedger(database: Database, workspace: string, project: ProjectOptio
 }
 
 const RECORDS: ReadonlySet<View['trigger']['kind']> = new Set(['report', 'fail', 'reconcile', 'settle'])
+// Rolls back a claim that the scope did not admit.
+const REFUSED = Symbol('refused')
 
 // An executor that stopped on its own.
 class Blocked extends Error {
@@ -1026,9 +1090,11 @@ function failureOf(error: unknown): { readonly reason: string, readonly stop: St
 }
 
 // What an earlier review or check found, for the author.
-function feedbackFrom({ report }: Run): string[] {
+// The material of a check lies in a folder of the engine: the author gets where to find it in the records, not its path.
+function feedbackFrom({ id, report }: Run): string[] {
   if (report?.record) {
-    return report.record.observations.filter(item => item.result === 'fail').map(item => `检查 ${item.check} 未通过，记录：${item.material}`)
+    return report.record.observations.filter(item => item.result === 'fail')
+      .map(item => `检查 ${item.check} 未通过，记录：运行 ${id} 第 ${item.seq} 项观察，材料摘要 ${item.materialDigest.slice(0, 12)}`)
   }
   return (report?.text ?? '').split('\n').filter(line => line.trim() !== '')
 }

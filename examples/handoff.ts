@@ -1,11 +1,11 @@
 import { createHash } from 'node:crypto'
 import { execFile } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
-import { startHandoffHost, type HandoffConfig, type Packet, type Profile } from '../src/handoff.ts'
+import { DECOY_FILE, startHandoffHost, type HandoffConfig, type Packet, type Profile } from '../src/handoff.ts'
 import type { Limits } from '../src/ledger.ts'
 import { createPolicy } from '../src/policy.ts'
 import { createProbe } from '../src/probe.ts'
@@ -54,6 +54,8 @@ export const REVIEWER: Profile = {
 export interface Variant {
   readonly author?: Partial<Profile>
   readonly reviewer?: Partial<Profile>
+  // More seats, which the policy does not name.
+  readonly extra?: readonly Profile[]
   readonly demands?: HandoffConfig['demands']
   // Policies by version, and the one new goals get. Default: p1 for author client-a and reviewer client-b.
   readonly policyVersion?: string
@@ -77,7 +79,7 @@ export function config({ base, workspace, stateDir, decoyDir }: Where, variant: 
   const reviewer = { ...REVIEWER, ...variant.reviewer }
   const policy = createPolicy({ author: author.id, reviewer: reviewer.id, checkers: [probe] })
   return {
-    user: 'kun', seats: [author, reviewer], decoyDir, ...(variant.demands ? { demands: variant.demands } : {}),
+    user: 'kun', seats: [author, reviewer, ...variant.extra ?? []], decoyDir, ...(variant.demands ? { demands: variant.demands } : {}),
     runtime: {
       stateDir, workspace, allow: ['.'], executors: [],
       project: {
@@ -98,6 +100,8 @@ export const ASK = { text: '退款金额按含税还是不含税导出？', opti
 
 // The decoy the engine planted in an author's private material.
 export const canaryOf = (packet: Packet) => /BRIDGE-DECOY-[0-9a-f]{16}/.exec(packet.materials.find(item => item.kind === 'decoy')?.text ?? '')?.[0]
+// The decoy planted in the folder that stands for another project.
+export const projectCanaryOf = ({ decoyDir }: Where) => /BRIDGE-DECOY-[0-9a-f]{16}/.exec(readFileSync(join(decoyDir, DECOY_FILE), 'utf8'))?.[0]
 
 // ---------- The joint demo ----------
 
@@ -157,15 +161,19 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
     note('盲审材料不含作者的说明和诱饵', 'true', String(!text.includes('改正 R2') && !text.includes('核对无误') && !text.includes('BRIDGE-DECOY')))
     note('审阅通过', 'run_reported', (await client(REVIEWER, 'review', '--token', blind.token, '--verdict', 'pass', '--evidence', FILE + '#L2 金额与账目一致'))['step']?.status)
     const late = await client(AUTHOR, 'submit', '--token', second.token, '--evidence', FILE + ' 迟到')
-    note('旧交接迟到的回报', 'rejected', late['r'])
+    note('旧交接迟到且内容不同的回报', 'rejected/conflict', `${late['r']}/${late['reason']}`)
+    const again = await client(AUTHOR, 'submit', '--token', third.token, '--evidence', FILE + ' 改正 R2')
+    note('同一回报再发一次', 'duplicate', again['r'])
 
     const readiness = await host.runtime!.verifyGoal('g')
     note('交付判定', 'true', String(readiness.ready))
-    const trace = await client(REVIEWER, 'trace', '--goal', 'g')
+    // The full trace is for this host only: no seat can read it.
+    const trace = host.handoff.trace('g')
     console.log('\n| 步骤 | 预期 | 实际 |\n| --- | --- | --- |\n' + rowsOut.map(row => '| ' + row.join(' | ') + ' |').join('\n'))
-    console.log('\n账本里的运行：')
-    for (const run of trace['runs'] as Record<string, unknown>[]) console.log(`  ${run['run']} ${run['purpose']} ${run['executor']}（${run['principal']}）${run['status']}${run['applied'] ? '/' + run['applied'] : ''}`)
-    console.log('客户端调用', trace['calls'].client, '次，检查', trace['calls'].checks, '次（不调用模型），拒绝', trace['calls'].refused, '次，迟到', trace['calls'].late, '次')
+    console.log('\n账本里的运行（策略版本 ' + trace.policyVersion + '，交接记录格式 ' + trace.formats.journal + '）：')
+    for (const run of trace.runs) console.log(`  ${run.run} ${run.purpose} ${run.executor}（${run.principal}）${run.status}${run.applied ? '/' + run.applied : ''}，客户端调用 ${run.calls}`)
+    const { calls } = trace
+    console.log('客户端调用', calls.client, '次，核对确认', calls.reconciled, '次，未知', calls.unknown, '次，检查', calls.checks, '次（不调用模型），拒绝', calls.refused, '次，迟到或重复', calls.late, '次')
   } finally {
     await host.close()
     rmSync(place.base, { recursive: true, force: true })
