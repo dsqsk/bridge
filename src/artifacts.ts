@@ -209,7 +209,7 @@ async function collect(root: string, scope: readonly string[]) {
 // symlinked root would describe another directory than the one authorized.
 // Parent directories of the root are part of the caller's trusted absolute path
 // (macOS tmpdir lives under the /var -> /private/var link).
-async function realRoot(root: string) {
+export async function realRoot(root: string) {
   let stat
   try {
     stat = await lstat(root)
@@ -222,7 +222,7 @@ async function realRoot(root: string) {
   return { dev: stat.dev, ino: stat.ino }
 }
 
-async function realParents(root: string, path: string): Promise<Rejection | null> {
+export async function realParents(root: string, path: string): Promise<Rejection | null> {
   const parts = path ? path.split('/') : []
   for (let index = 1; index < parts.length; index++) {
     const prefix = parts.slice(0, index).join('/')
@@ -287,7 +287,7 @@ function requireRoot(root: string) {
 }
 
 // Relative POSIX paths only; '' is the workspace itself. Escapes are errors, not rejections.
-function normalize(path: string) {
+export function normalize(path: string) {
   if (typeof path !== 'string' || !path || path.includes('\0') || path.includes('\\') || isAbsolute(path)) {
     throw new Error('Invalid relative path')
   }
@@ -296,7 +296,7 @@ function normalize(path: string) {
   return result === '.' ? '' : result.replace(/\/$/, '')
 }
 
-function covers(scope: string, path: string) {
+export function covers(scope: string, path: string) {
   return scope === '' || path === scope || path.startsWith(scope + '/')
 }
 

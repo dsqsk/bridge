@@ -24,8 +24,8 @@ const registry: Registry = {
   executors: [
     { id: 'author', principal: 'model:a' },
     { id: 'author-2', principal: 'model:b' },
-    { id: 'probe', principal: 'tool:probe', checks: ['header', 'rows', 'speed', 'exists'] },
-    { id: 'probe-2', principal: 'tool:probe-2', checks: ['header', 'rows', 'speed', 'exists'] },
+    { id: 'probe', principal: 'tool:probe', checks: ['header', 'rows', 'speed', 'exists'], detached: ['header', 'rows', 'speed', 'exists'] },
+    { id: 'probe-2', principal: 'tool:probe-2', checks: ['header', 'rows', 'speed', 'exists'], detached: ['header', 'rows', 'speed', 'exists'] },
     { id: 'author-alias', principal: 'model:a' },
     { id: 'critic', principal: 'model:c' },
     { id: 'helper', principal: 'model:h' },
@@ -1869,6 +1869,41 @@ test('L18 replay covers results applied later, reconciled, carried, retracted an
   assert.equal(statusOf(b, 'q-acc-export'), 'open')
   assert.deepEqual(b.ledger.verify(GOAL), [])
   assert.equal(b.ledger.goal(GOAL)?.version, b.ledger.events(GOAL).length)
+})
+
+test('B14 new measurement conditions reopen facts that rest on each other as one change that can be replayed', t => {
+  const b = bench(t)
+  b.ok(create())
+  const one = { questionId: 'one', version: 1 }
+  const two = { questionId: 'two', version: 1 }
+  b.ok(register(1, fact('one', ['speed'])))
+  b.ok(register(1, { ...fact('two', ['exists']), dependsOn: ['one'] }))
+  for (const [root, name] of [[one, 'speed'], [two, 'exists']] as const) {
+    const run = begin(b, check(root, [name]))
+    done(b.ledger.report(run.runId, record(run, [[name, 'pass']])))
+  }
+  assert.deepEqual([statusOf(b, 'one'), statusOf(b, 'two')], ['closed', 'closed'])
+  const warm: Command = { kind: 'measurement', goalId: GOAL, goalRevision: 1, measurement: { start: 'warm' } }
+  const before = dump(b.db)
+  let nth = 1
+  for (; ; nth++) {
+    const ledger = new Ledger(failing(b.db, nth).db, { workspace: join(b.path, '..', 'workspace'), registry, policyVersion: 'p1', next: () => [], now: () => 1000 })
+    try {
+      assert.equal(ledger.command('kun', 'warm', warm).r, 'accepted')
+      break
+    } catch (error) {
+      assert.match(String(error), /injected failure/)
+      assert.equal(dump(b.db), before, 'after failed write ' + nth)
+    }
+  }
+  assert.ok(nth > 3)
+  assert.deepEqual([statusOf(b, 'one'), statusOf(b, 'two')], ['open', 'waiting_dependency'])
+  assert.deepEqual(b.ledger.verify(GOAL), [])
+  // The same conditions again change nothing.
+  const versions = () => b.ledger.goal(GOAL)!.state.questions.map(item => item.ref.version)
+  const reopened = versions()
+  b.ok({ ...warm })
+  assert.deepEqual(versions(), reopened)
 })
 
 test('L22 a command id cannot collide with an input that another event sent along', t => {
