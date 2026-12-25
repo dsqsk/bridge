@@ -316,3 +316,91 @@ test('a discussion is bound to the current revision of an active goal of the sam
   const again = ledger.start(user, 'start-0002', { kind: 'question', question: '还量吗？', goal: { goalId: 'g', goalRevision: 1 } })
   assert.equal(again.r === 'rejected' && again.reason, 'goal_cancelled')
 })
+
+// Participants that run hook once, as the n-th question returns.
+function hooked(calls: { n: number }, at: number, hook: () => void): Participant[] {
+  let done = false
+  return participants(calls).map(item => ({
+    ...item, async ask(prompt: string, schema: object, signal: AbortSignal) {
+      const value = await item.ask(prompt, schema, signal)
+      if (calls.n === at && !done) {
+        done = true
+        hook()
+      }
+      return value
+    },
+  }))
+}
+
+test('B13-05 a goal cancelled before begin: nothing is asked, the reservation ends and holds up nobody', async t => {
+  const { runtime, ledger, outputDir } = await withGoal(t)
+  const started = ledger.start(user, 'start-0001', { kind: 'question', question: '怎么量？', goal: { goalId: 'g', goalRevision: 1 } })
+  assert.ok(started.r === 'accepted')
+  assert.equal(runtime.command('kun', 'cancel', { kind: 'cancel', goalId: 'g', reason: '不做了' }).r, 'accepted')
+  const calls = { n: 0 }
+  await assert.rejects(discuss({ question: '怎么量？', participants: participants(calls), outputDir, journal: ledger.journal(started.id) }), NotBegun)
+  assert.equal(calls.n, 0)
+  const record = ledger.read(started.id)!
+  assert.deepEqual([record.status, record.calls, record.stopped, record.asked], ['abandoned', 0, 'goal_cancelled', 0])
+  assert.deepEqual(ledger.live(), [])
+  assert.equal(ledger.start(user, 'start-0002', { kind: 'question', question: '别的问题' }).r, 'accepted')
+})
+
+test('B13-05 a goal cancelled as the last proposal returns: the critiques are not asked', async t => {
+  const { runtime, ledger, outputDir } = await withGoal(t)
+  const started = ledger.start(user, 'start-0001', { kind: 'question', question: '怎么量？', goal: { goalId: 'g', goalRevision: 1 } })
+  assert.ok(started.r === 'accepted')
+  const calls = { n: 0 }
+  const cancel = () => assert.equal(runtime.command('kun', 'cancel', { kind: 'cancel', goalId: 'g', reason: '不做了' }).r, 'accepted')
+  await assert.rejects(discuss({ question: '怎么量？', participants: hooked(calls, 2, cancel), outputDir, journal: ledger.journal(started.id) }), DiscussionClosed)
+  assert.equal(calls.n, 2)
+  const record = ledger.read(started.id)!
+  // The answers that came back are kept; the discussion has ended.
+  assert.deepEqual([record.status, record.asked, record.answered, record.stopped], ['cancelled', 2, 2, 'goal_cancelled'])
+  assert.equal(record.seats.filter(seat => seat.proposal).length, 2)
+  assert.deepEqual(ledger.live(), [])
+})
+
+test('B13-05 a goal that stays active runs the whole discussion', async t => {
+  const { ledger, outputDir } = await withGoal(t)
+  const started = ledger.start(user, 'start-0001', { kind: 'question', question: '怎么量？', goal: { goalId: 'g', goalRevision: 1 } })
+  assert.ok(started.r === 'accepted')
+  const calls = { n: 0 }
+  await discuss({ question: '怎么量？', participants: hooked(calls, 2, () => {}), outputDir, journal: ledger.journal(started.id) })
+  assert.equal(calls.n, 4)
+  assert.equal(ledger.read(started.id)!.stopped, undefined)
+})
+
+test('B13-05 a decision changed after its follow-up was confirmed: the old follow-up asks nobody, the new one may run', async t => {
+  const { ledger, id, version, run } = await decided(t)
+  const first = ledger.confirm(user, 'confirm-1', id, version)
+  assert.ok(first.r === 'accepted')
+  assert.equal(ledger.decide(user, 'decide-2', id, ledger.read(id)!.version, 'A', '改主意了').r, 'accepted')
+  const calls = { n: 0 }
+  await assert.rejects(run(first.id, first.question, calls), NotBegun)
+  assert.equal(calls.n, 0)
+  const child = ledger.read(first.id)!
+  assert.deepEqual([child.status, child.calls, child.stopped], ['abandoned', 0, 'stale_decision'])
+  // Nothing is left to reconcile: the follow-up of the new decision is confirmed on the version shown.
+  const after = ledger.read(id)!
+  assert.deepEqual(after.attempts.map(item => item.status), ['abandoned'])
+  const second = ledger.confirm(user, 'confirm-2', id, after.version)
+  assert.ok(second.r === 'accepted')
+  assert.notEqual(second.question, first.question)
+  await run(second.id, second.question, calls)
+  assert.equal(calls.n, 4)
+})
+
+test('B13-05 a decision changed while its follow-up runs: no question goes out after it', async t => {
+  const { ledger, id, version, dir } = await decided(t)
+  const first = ledger.confirm(user, 'confirm-1', id, version)
+  assert.ok(first.r === 'accepted')
+  const calls = { n: 0 }
+  const change = () => assert.equal(ledger.decide(user, 'decide-2', id, ledger.read(id)!.version, 'A', '').r, 'accepted')
+  await assert.rejects(discuss({ question: first.question, participants: hooked(calls, 2, change), outputDir: join(dir, 'export'), journal: ledger.journal(first.id) }), DiscussionClosed)
+  assert.equal(calls.n, 2)
+  const child = ledger.read(first.id)!
+  assert.deepEqual([child.status, child.asked, child.answered, child.stopped], ['cancelled', 2, 2, 'stale_decision'])
+  assert.deepEqual(ledger.live(), [])
+  assert.deepEqual(ledger.read(id)!.attempts.map(item => item.status), ['cancelled'])
+})

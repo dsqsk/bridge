@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { lstat, mkdir, readFile, readdir, rename, writeFile } from 'node:fs/promises'
+import { link, lstat, mkdir, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import { join } from 'node:path'
 import {
@@ -129,6 +129,7 @@ const REFUSALS: Readonly<Record<Reason, readonly [number, string]>> = {
   unknown_goal: [409, '没有这个目标'],
   goal_cancelled: [409, '目标已经取消'],
   stale_goal: [409, '目标在你看过之后有了新版本，请按新版本重新发起'],
+  stale_decision: [409, '决定在确认之后改过，按旧决定的执行已经停止，请按新决定重新确认'],
   read_only: [409, '这里的记录只读'],
   exists: [409, '这场讨论已经在账本里，请刷新后再决定'],
 }
@@ -253,12 +254,19 @@ const readFindings = (sheet: string) =>
   [...sheet.matchAll(/^- \[([0-9a-f]{6})\] 判定：\n  - 问题：(.*)\n  - 依据：(.*)$/gm)]
     .map(([, key, text, basis]) => ({ key: key!, text: text!, basis: basis! }))
 
-// The sheet is the same file the experiment command reads and writes, so either can be used.
+// The first complete score given on a page, whichever process gave it. Made with link(), which fails when the
+// file exists, so of two scores sent at once exactly one is made and the other is refused. Never replaced.
+const SCORED = 'scored.md'
+
+const readOptional = (file: string) => readFile(file, 'utf8').catch((error: NodeJS.ErrnoException) => {
+  if (error.code === 'ENOENT') return undefined
+  throw error
+})
+
+// The sheet is the same file the experiment command reads and writes, so either can be used. A score made on
+// a page counts first: it is what was revealed.
 async function readComparison(directory: string, discussion: Discussion): Promise<Comparison | undefined> {
-  const sheet = await readFile(join(directory, 'sheet.md'), 'utf8').catch((error: NodeJS.ErrnoException) => {
-    if (error.code === 'ENOENT') return undefined
-    throw error
-  })
+  const sheet = await readOptional(join(directory, SCORED)) ?? await readOptional(join(directory, 'sheet.md'))
   if (sheet === undefined) return undefined
   try {
     return compare(discussion, readMarks(sheet))
@@ -520,12 +528,37 @@ export class Discussions {
       + '\n判断意见用时：' + judgeMinutes + ' 分钟\n\n预计修改用时：' + fixMinutes + ' 分钟\n'
     compare(discussion, readMarks(filled))
     await mkdir(directory, { recursive: true, mode: 0o700 })
-    const file = join(directory, 'sheet.md')
-    // A sheet someone began to fill by hand is kept under another name.
-    const old = await readFile(file, 'utf8').catch(() => blank)
-    if (old !== blank) await rename(file, join(directory, 'sheet-' + randomUUID().slice(0, 8) + '.md'))
-    await replace(file, filled)
+    // Only the first score counts, also against another page of the same folder: a later one is refused and
+    // never replaces what was revealed.
+    const claim = join(directory, SCORED)
+    const temporary = claim + '.' + randomUUID() + '.tmp'
+    await writeFile(temporary, filled, { mode: 0o600 })
+    let first = true
+    try {
+      await link(temporary, claim)
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
+      first = false
+    } finally {
+      await rm(temporary, { force: true })
+    }
+    await installSheet(directory, blank, await readFile(claim, 'utf8'))
+    if (!first) throw new RequestError(409, '已经揭晓，打分不能再改')
   }
+}
+
+// Puts the first score into sheet.md, where the experiment command reads it. A sheet someone began to fill by
+// hand is kept under another name. Running twice at once writes the same content twice.
+async function installSheet(directory: string, blank: string, scored: string) {
+  const file = join(directory, 'sheet.md')
+  const old = await readOptional(file)
+  if (old === scored) return
+  if (old !== undefined && old !== blank) {
+    await rename(file, join(directory, 'sheet-' + randomUUID().slice(0, 8) + '.md')).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== 'ENOENT') throw error
+    })
+  }
+  await replace(file, scored)
 }
 
 const fields = (value: unknown) => (typeof value === 'object' && value !== null && !Array.isArray(value) ? value : {}) as Record<string, unknown>

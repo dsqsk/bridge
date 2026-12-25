@@ -1,12 +1,13 @@
 import { randomUUID } from 'node:crypto'
+import { existsSync, mkdirSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
-import { join, resolve } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import { parseArgs } from 'node:util'
 import { loadParticipants } from './discuss-config.ts'
 import { DiscussionLedger } from './discussion-ledger.ts'
 import { nativeLauncher } from './next.ts'
 import { openDatabase } from './store.ts'
-import { pendingText, type Pending } from './ui-inbox.ts'
+import { parseKey, pendingText, type Pending } from './ui-inbox.ts'
 import { digest, Discussions, RequestError, type DiscussionView } from './ui.ts'
 
 // npm run discuss -- [--config file] [--live] [--review material.txt] [--goal id@revision] "question"
@@ -39,6 +40,13 @@ const { values, positionals } = parseArgs({
   },
 })
 
+// A goal belongs to a project host. Without one, nothing here may run in its name: refused before anything is
+// checked or asked, rather than dropped.
+if (values.goal !== undefined && (values.connect === undefined || !values.live)) {
+  console.error('--goal 只能和 --connect（项目宿主的地址）及 --live 一起用。没有发起，也没有调用任何客户端')
+  process.exit(2)
+}
+
 // Every request to a host, or every call to the discussions of this folder: both answer in the same shapes.
 interface Place {
   view(id: string): Promise<DiscussionView>
@@ -56,8 +64,10 @@ interface Place {
 
 function remote(address: string): Place {
   if (!/^http:\/\/(127\.0\.0\.1|localhost):\d{1,5}$/.test(address)) throw new Error('--connect 只接受本机回环地址，例如 http://127.0.0.1:4870')
+  // Only the host named: a redirect, wherever it points, is an error and is not followed.
+  const fetch = (path: string, init: RequestInit = {}) => globalThis.fetch(address + path, { ...init, redirect: 'error' })
   const call = async (method: string, path: string, body?: object) => {
-    const response = await fetch(address + path, {
+    const response = await fetch(path, {
       method, headers: { origin: address, 'content-type': 'application/json' }, ...(body ? { body: JSON.stringify(body) } : {}),
     })
     const value = await response.json() as Record<string, unknown>
@@ -69,7 +79,7 @@ function remote(address: string): Place {
     view: async id => await call('GET', path(id)) as unknown as DiscussionView,
     decide: async (id, body) => ({ repeated: (await call('PUT', path(id, 'decision'), body))['repeated'] === true }),
     report: async id => {
-      const response = await fetch(address + path(id, 'report'))
+      const response = await fetch(path(id, 'report'))
       if (!response.ok) throw new Error(String(((await response.json()) as Record<string, unknown>)['error']))
       return await response.text()
     },
@@ -82,7 +92,7 @@ function remote(address: string): Place {
       return listed['questions'] as Pending[]
     },
     answer: async body => {
-      const response = await fetch(address + '/api/inbox/answer', { method: 'PUT', headers: { origin: address }, body: JSON.stringify(body) })
+      const response = await fetch('/api/inbox/answer', { method: 'PUT', headers: { origin: address }, body: JSON.stringify(body) })
       return await response.json() as { r: string, message?: string }
     },
     idle: async () => {},
@@ -94,10 +104,15 @@ function remote(address: string): Place {
 const interrupt = new AbortController()
 process.once('SIGINT', () => interrupt.abort())
 
+// The first run in a folder makes .bridge for the ledger. Only showing or exporting makes nothing: without a
+// ledger yet, they read the records from before B13 as they are.
 function local(dir: string): Place {
-  const database = openDatabase(resolve('.bridge/discussions.db'))
+  const path = resolve('.bridge/discussions.db')
+  const writes = values.live || values.decide !== undefined || values.confirm !== undefined || values.reconcile !== undefined
+  if (writes) mkdirSync(dirname(path), { recursive: true, mode: 0o700 })
+  const database = writes || existsSync(path) ? openDatabase(path) : undefined
   const discussions = new Discussions({
-    dir, ledger: new DiscussionLedger(database),
+    dir, ...(database ? { ledger: new DiscussionLedger(database) } : {}),
     launcher: nativeLauncher(process.cwd(), { outputDir: dir, signal: interrupt.signal, config: resolve(values.config) }),
   })
   const project = () => { throw new Error('目标的问题在项目宿主里：先运行 ui-cli --project，再加 --connect 它显示的地址') }
@@ -105,7 +120,7 @@ function local(dir: string): Place {
     view: id => discussions.view(id), decide: (id, body) => discussions.decide(id, body), report: id => discussions.report(id),
     confirm: (id, body) => discussions.confirm(id, body), reconcile: async (id, body) => discussions.reconcile(id, body),
     start: body => discussions.start(body), inbox: project, answer: project,
-    idle: () => discussions.idle(), close: () => database.close(),
+    idle: () => discussions.idle(), close: () => database?.close(),
   }
 }
 
@@ -158,14 +173,14 @@ async function act(place: Place): Promise<number> {
     return 0
   }
   if (values.answer !== undefined) {
-    const key = /^(.+)@(\d+)\/(.+)@(\d+)$/.exec(values.answer)
+    const key = parseKey(values.answer)
     if (!key || values.choice === undefined) {
-      console.error('答复要写明 --answer（--inbox 列出的编号）和 --choice（所选一项的编号）')
+      console.error('答复要写明 --answer（--inbox 列出的编号，原样复制）和 --choice（所选一项的编号）')
       return 2
     }
     // The same answer sent again has the same number and is recorded once.
     const result = await place.answer({
-      goalId: key[1], goalRevision: Number(key[2]), questionId: key[3], version: Number(key[4]), choice: values.choice,
+      ...key, choice: values.choice,
       answerId: 'cli-' + digest([values.answer, values.choice]),
     })
     console.log(result.r === 'accepted' ? '答复已登记。' : result.r === 'duplicate' ? '这个答复已经登记过，没有重复登记。' : '没有登记：' + result.message)

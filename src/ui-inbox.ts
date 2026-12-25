@@ -29,8 +29,33 @@ export type Answered =
   | { readonly r: 'duplicate', readonly decisionId?: string }
   | { readonly r: 'refused', readonly reason: string, readonly message: string, readonly current?: Pending }
 
-const keyOf = (goalId: string, goalRevision: number, questionId: string, version: number) =>
-  goalId + '@' + goalRevision + '/' + questionId + '@' + version
+// goal@revision/question@version, each id percent-encoded so that an @, / or % in an id cannot shift a part
+// into another. Simple ids read as they are. One key names one question, and parseKey gives it back.
+export const keyOf = (goalId: string, goalRevision: number, questionId: string, version: number) =>
+  encodeURIComponent(goalId) + '@' + goalRevision + '/' + encodeURIComponent(questionId) + '@' + version
+
+export interface Key {
+  readonly goalId: string
+  readonly goalRevision: number
+  readonly questionId: string
+  readonly version: number
+}
+
+// Undefined for anything keyOf does not write exactly, such as a key of an older form whose ids held @ or /.
+export function parseKey(key: string): Key | undefined {
+  const parts = /^([^@/]+)@([1-9]\d{0,14})\/([^@/]+)@([1-9]\d{0,14})$/.exec(key)
+  if (!parts) return undefined
+  let goalId: string
+  let questionId: string
+  try {
+    goalId = decodeURIComponent(parts[1]!)
+    questionId = decodeURIComponent(parts[3]!)
+  } catch {
+    return undefined
+  }
+  const parsed = { goalId, goalRevision: Number(parts[2]), questionId, version: Number(parts[4]) }
+  return keyOf(parsed.goalId, parsed.goalRevision, parsed.questionId, parsed.version) === key ? parsed : undefined
+}
 
 // Only questions with options: facts are for checks, and confirming an acceptance is not done here.
 export async function pending(desk: Desk, goalId?: string): Promise<Pending[]> {

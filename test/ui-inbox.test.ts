@@ -8,11 +8,22 @@ import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { Runtime } from '../src/runtime.ts'
 import { createUi, Discussions } from '../src/ui.ts'
-import { answer, pending, pendingText } from '../src/ui-inbox.ts'
+import { answer, keyOf, parseKey, pending, pendingText } from '../src/ui-inbox.ts'
 import { goal, mock, page, probe, project } from './fixtures/project.ts'
 
 // B13: questions of a goal answered from the page or the terminal. One version shown to both, one
 // recorded decision per answer, nothing for what cannot be bound to exactly one option.
+
+test('B13-06 a key names one question and reads back as it was written; simple ids keep their keys', () => {
+  assert.equal(keyOf('g', 1, 'measure', 1), 'g@1/measure@1')
+  const pairs = [['g2', 'x@1/measure'], ['g2@1/x', 'measure'], ['a%40b', 'q'], ['a@b', 'q'], ['目标', '问题 一'], ['g', '%']] as const
+  const keys = pairs.map(([goalId, questionId]) => keyOf(goalId, 3, questionId, 7))
+  assert.equal(new Set(keys).size, keys.length)
+  pairs.forEach(([goalId, questionId], i) => assert.deepEqual(parseKey(keys[i]!), { goalId, goalRevision: 3, questionId, version: 7 }))
+  for (const bad of ['g2@1/x@1/measure@1', 'g@1/measure', 'g@0/measure@1', 'g@1/measure@01', 'g@1/x%2fy@1', 'g@1/%zz@1', '@1/q@1', 'g@1/q@1 ', 'g@1//q@1']) {
+    assert.equal(parseKey(bad), undefined, bad)
+  }
+})
 
 async function engine(t: TestContext) {
   const base = mkdtempSync(join(tmpdir(), 'bridge-b13-'))

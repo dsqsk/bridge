@@ -1,7 +1,8 @@
 import { once } from 'node:events'
 import type { Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
-import { join } from 'node:path'
+import { mkdir } from 'node:fs/promises'
+import { dirname, join } from 'node:path'
 import { DiscussionLedger } from './discussion-ledger.ts'
 import type { Launcher } from './next.ts'
 import { Runtime, type RuntimeOptions } from './runtime.ts'
@@ -76,6 +77,8 @@ export async function startProjectHost(project: ProjectHost, port = 0): Promise<
 }
 
 export async function startLocalHost(local: LocalHost, port = 0): Promise<Host> {
+  // The first run in a folder that has no .bridge yet makes it.
+  if (local.ledgerPath !== undefined) await mkdir(dirname(local.ledgerPath), { recursive: true, mode: 0o700 })
   const database = local.ledgerPath === undefined ? undefined : openDatabase(local.ledgerPath)
   try {
     return await serve({

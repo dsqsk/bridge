@@ -269,6 +269,44 @@ test('a half-filled sheet stays blind and is kept when the page saves', async t 
   assert.equal((await readdir(directory)).filter(name => /^sheet-/.test(name)).length, 1)
 })
 
+test('B13-09 two scores sent at once, to one page or to two of the same folder: only the first counts', async t => {
+  for (const [legacy, two] of [[false, false], [false, true], [true, true]] as const) {
+    const { base, dir, id, directory, get, put, origin, ledger } = await setup(t, { kind: 'review', legacy })
+    // A second host of the same folder and database, as another window would be.
+    let other = origin
+    if (two) {
+      const db = openDatabase(join(base, 'bridge.db'))
+      const second = await serve(new Discussions({ dir, ledger: new DiscussionLedger(db) }))
+      t.after(() => { second.close(); db.close() })
+      other = second.origin
+    }
+    // A draft begun by hand is kept, once.
+    const draft = blindSheet(legacy ? JSON.parse(await readFile(join(directory, 'discussion.json'), 'utf8')) : ledger.discussion(id)!).replace('判定：\n', '判定：P1\n')
+    await writeFile(join(directory, 'sheet.md'), draft)
+    const findings = (await get('/api/discussions/' + id)).body.findings
+    const all = (mark: string) => JSON.stringify({ marks: Object.fromEntries(findings.map((item: any) => [item.key, mark])), judgeMinutes: 1, fixMinutes: 0 })
+    const sent = await Promise.all([put(id, all('x'), origin, 'score'), fetch(other + '/api/discussions/' + id + '/score', { method: 'PUT', headers: { origin: other }, body: all('-') })])
+    assert.deepEqual(sent.map(item => item.status).sort(), [200, 409])
+    const won = sent[0]!.status === 200 ? 'x' : '-'
+    const sheet = await readFile(join(directory, 'sheet.md'), 'utf8')
+    assert.equal(sheet, await readFile(join(directory, 'scored.md'), 'utf8'))
+    assert.deepEqual([...new Set(readMarks(sheet).values())], [won])
+    const { body } = await get('/api/discussions/' + id)
+    assert.equal(body.blind, false)
+    // A later score, from either page, changes nothing that was revealed.
+    for (const from of [origin, other]) {
+      const late = await fetch(from + '/api/discussions/' + id + '/score', { method: 'PUT', headers: { origin: from }, body: all(won === 'x' ? '-' : 'x') })
+      assert.equal(late.status, 409)
+    }
+    assert.equal(await readFile(join(directory, 'sheet.md'), 'utf8'), sheet)
+    assert.deepEqual((await get('/api/discussions/' + id)).body.comparison, body.comparison)
+    const names = await readdir(directory)
+    const kept = await Promise.all(names.filter(name => /^sheet-/.test(name)).map(name => readFile(join(directory, name), 'utf8')))
+    assert.equal(kept.filter(item => item === draft).length, 1)
+    assert.equal(names.filter(name => name.endsWith('.tmp')).length, 0)
+  }
+})
+
 test('a record from before reviews existed is read as a question', async t => {
   const { id, directory, get } = await setup(t, { legacy: true })
   const file = join(directory, 'discussion.json')

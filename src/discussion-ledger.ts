@@ -68,6 +68,8 @@ export interface DiscussionRecord {
   readonly asked: number
   readonly answered: number
   readonly calls?: number
+  // Why the ledger stopped it before a question went out: its goal or the decision it carried out changed.
+  readonly stopped?: Reason
   readonly decision?: Decided
   readonly decisions: readonly Decided[]
   readonly attempts: readonly Attempt[]
@@ -76,7 +78,7 @@ export interface DiscussionRecord {
 export type Reason =
   | 'invalid' | 'unknown_discussion' | 'stale_version' | 'conflicting_duplicate' | 'not_ended' | 'not_a_question' | 'not_an_option'
   | 'no_next' | 'attempt_open' | 'already_done' | 'busy' | 'not_open' | 'calls_required' | 'unknown_goal' | 'goal_cancelled'
-  | 'stale_goal' | 'read_only' | 'exists'
+  | 'stale_goal' | 'stale_decision' | 'read_only' | 'exists'
 export type Refused = { readonly r: 'rejected', readonly reason: Reason, readonly version?: number }
 export type Done<T> = (({ readonly r: 'accepted' } | { readonly r: 'duplicate' }) & T) | Refused
 
@@ -169,6 +171,7 @@ export class DiscussionLedger {
     let asked = 0
     let answered = 0
     let calls: number | undefined
+    let stopped: Reason | undefined
     const decisions: Decided[] = []
     for (const event of events) {
       const body = event.body
@@ -192,6 +195,9 @@ export class DiscussionLedger {
         failures.push({ name: String(body['name']), phase: body['phase'] as Failure['phase'], reason: String(body['reason']) })
       } else if (event.kind === 'reconciled' || event.kind === 'released') {
         calls = Number(body['calls'])
+        if (typeof body['stale'] === 'string') stopped = body['stale'] as Reason
+      } else if (event.kind === 'ended' && typeof body['stale'] === 'string') {
+        stopped = body['stale'] as Reason
       } else if (event.kind === 'decided') {
         decisions.push({
           choice: String(body['choice']), note: String(body['note']), decidedAt: new Date(event.at).toISOString(),
@@ -212,7 +218,7 @@ export class DiscussionLedger {
       ...(startedAt === undefined ? {} : { startedAt }),
       ...(row.goalId === null ? {} : { goal: { goalId: row.goalId, goalRevision: row.goalRevision! } }),
       ...(row.parent === null ? {} : { parent: { id: row.parent, attempt: row.attempt! } }),
-      seats, failures, asked, answered, ...(calls === undefined ? {} : { calls }),
+      seats, failures, asked, answered, ...(calls === undefined ? {} : { calls }), ...(stopped === undefined ? {} : { stopped }),
       ...(decisions.length ? { decision: decisions.at(-1)! } : {}), decisions,
       attempts: this.#attempts(id),
     }
@@ -313,6 +319,14 @@ export class DiscussionLedger {
       const row = this.#row(id)
       // Anything else, including a question that is not the one reserved, starts nothing.
       if (!row || row.status !== 'reserved' || row.kind !== kind || row.question !== question) return false
+      // The goal or the decision it was reserved for is no longer what it was: nothing was asked, and nothing
+      // will be. It ends here, with no calls, so that it holds up nobody.
+      const stale = this.#stale(row)
+      if (stale) {
+        this.#append(id, 'released', digestOf({ kind: 'released', stale }), 'released', ENGINE, { calls: 0, stale }, 'abandoned')
+        this.#followed(row, 'abandoned')
+        return false
+      }
       this.#append(id, 'began', digestOf({ startedAt, seats }), 'began', ENGINE, { startedAt, seats: seats.map(({ name, participant }) => ({ name, participant })) }, 'running')
       return true
     })
@@ -328,6 +342,15 @@ export class DiscussionLedger {
       if (prior || row.status !== 'running') {
         this.#quarantine(id, eventId, digest, body, prior ? 'different content for a recorded step' : 'discussion is ' + row.status)
         return row.status
+      }
+      // Before every question, also between rounds: a goal cancelled or revised, or a decision changed, since
+      // it began stops it before the question goes out. What was asked and answered stays as it was.
+      const stale = kind === 'asking' ? this.#stale(row) : undefined
+      if (stale) {
+        this.#quarantine(id, eventId, digest, body, 'stopped: ' + stale)
+        this.#append(id, 'ended', digestOf({ kind: 'ended', body: { status: 'cancelled', stale } }), 'ended', ENGINE, { status: 'cancelled', stale }, 'cancelled')
+        this.#followed(row, 'cancelled')
+        return 'cancelled'
       }
       if (kind === 'ended') {
         const status = body['status']
@@ -481,6 +504,20 @@ export class DiscussionLedger {
     if (!row) return 'unknown_goal'
     if (row['status'] !== 'active') return 'goal_cancelled'
     return Number(row['revision']) === revision ? undefined : 'stale_goal'
+  }
+
+  // Why a reserved or running discussion may no longer ask: its goal revision is no longer the active one, or
+  // the decision it carries out is no longer the latest of its parent.
+  #stale(row: Row): Reason | undefined {
+    if (row.goalId !== null) {
+      const bound = this.#goal(row.goalId, row.goalRevision!)
+      if (bound) return bound
+    }
+    if (row.parent !== null) {
+      const latest = this.#db.sql.prepare(`SELECT max(seq) AS seq FROM discussion_events WHERE discussion_id = ? AND kind = 'decided'`).get(row.parent)
+      if (Number(latest?.['seq']) !== row.decisionSeq) return 'stale_decision'
+    }
+    return undefined
   }
 
   #prior(id: string, eventId: string): Event | undefined {
