@@ -1,12 +1,12 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
 import {
-  appendFileSync, closeSync, constants, existsSync, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync,
-  realpathSync, truncateSync, writeSync,
+  closeSync, constants, existsSync, fstatSync, fsyncSync, ftruncateSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync,
+  realpathSync, writeSync, type Stats,
 } from 'node:fs'
 import { once } from 'node:events'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import type { AddressInfo } from 'node:net'
-import { isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { createManifest } from './artifacts.ts'
 import { Unconfirmed, type Executor, type Work } from './core/executor.ts'
 import type { Asked, Result } from './core/review.ts'
@@ -210,39 +210,66 @@ const ANSWERS: ReadonlySet<EntryKind> = new Set(['asked', 'submitted', 'reviewed
 // ---------- The journal ----------
 
 // Append only. A line that a crash cut short is not a record; a line of a format this program does not know
-// stops it, so that nothing is read the wrong way or rewritten.
+// stops it, so that nothing is read the wrong way or rewritten. Opened only by an engine that holds the lock of
+// its state (B15-09): the folder is a folder of this user in that state and apart from the workspace, and no
+// link is followed, so that a refusal changes no file.
 export class Journal {
   readonly path: string
   readonly #entries: Entry[] = []
 
-  constructor(dir: string) {
-    mkdirSync(dir, { recursive: true, mode: 0o700 })
+  constructor(dir: string, workspace: string) {
+    const parent = lstatSync(dirname(dir))
+    if (parent.isSymbolicLink() || !parent.isDirectory()) throw new Error('交接记录要放在引擎的状态目录里：' + dir)
+    if (!lstatSync(dir, { throwIfNoEntry: false })) mkdirSync(dir, { mode: 0o700 })
+    const folder = lstatSync(dir)
+    if (folder.isSymbolicLink() || !folder.isDirectory()) throw new Error('交接记录目录必须是目录，不能是链接：' + dir)
+    owned(folder, dir)
+    const real = realpathSync(dir)
+    const space = realpathSync(workspace)
+    if (inside(real, space) || inside(space, real)) throw new Error('交接记录不能放在工作区里：' + dir)
     this.path = join(dir, 'journal.jsonl')
-    if (!existsSync(this.path)) return
-    const content = readFileSync(this.path, 'utf8')
-    const lines = content.split('\n')
-    // The last part has no line end: torn, or empty.
-    for (const line of lines.slice(0, -1)) {
-      let entry: Entry
-      try {
-        entry = JSON.parse(line) as Entry
-      } catch {
-        throw new Error('无法解释的交接记录，不迁移也不改写：' + this.path)
+    const fd = openSync(this.path, constants.O_RDWR | constants.O_CREAT | constants.O_NOFOLLOW, 0o600)
+    try {
+      const stat = fstatSync(fd)
+      if (!stat.isFile()) throw new Error('交接记录不是普通文件，不读也不改：' + this.path)
+      owned(stat, this.path)
+      const buffer = Buffer.alloc(stat.size)
+      const read = readSync(fd, buffer, 0, stat.size, 0)
+      const lines = buffer.subarray(0, read).toString('utf8').split('\n')
+      // The last part has no line end: torn, or empty.
+      for (const line of lines.slice(0, -1)) {
+        let entry: Entry
+        try {
+          entry = JSON.parse(line) as Entry
+        } catch {
+          throw new Error('无法解释的交接记录，不迁移也不改写：' + this.path)
+        }
+        if (entry?.format !== FORMAT) throw new Error(`交接记录格式 ${String(entry?.format)} 无法解释，不迁移也不改写：${this.path}`)
+        this.#entries.push(entry)
       }
-      if (entry?.format !== FORMAT) throw new Error(`交接记录格式 ${String(entry?.format)} 无法解释，不迁移也不改写：${this.path}`)
-      this.#entries.push(entry)
+      // Only after every whole line was understood: a crash cut this one short, so it never was a record. Left in
+      // place, the next entry would be joined to it.
+      const torn = lines.at(-1)!
+      if (torn !== '') {
+        ftruncateSync(fd, read - Buffer.byteLength(torn))
+        fsyncSync(fd)
+      }
+    } finally {
+      closeSync(fd)
     }
-    // Only after every whole line was understood: a crash cut this one short, so it never was a record. Left in
-    // place, the next entry would be joined to it.
-    const torn = lines.at(-1)!
-    if (torn !== '') truncateSync(this.path, Buffer.byteLength(content) - Buffer.byteLength(torn))
   }
 
   get entries(): readonly Entry[] { return this.#entries }
 
   add(entry: Omit<Entry, 'format' | 'seq' | 'at'>): Entry {
     const full: Entry = { format: FORMAT, seq: (this.#entries.at(-1)?.seq ?? 0) + 1, at: Date.now(), ...entry }
-    appendFileSync(this.path, JSON.stringify(full) + '\n', { flush: true, mode: 0o600 })
+    const fd = openSync(this.path, constants.O_WRONLY | constants.O_APPEND | constants.O_NOFOLLOW)
+    try {
+      writeSync(fd, JSON.stringify(full) + '\n')
+      fsyncSync(fd)
+    } finally {
+      closeSync(fd)
+    }
     this.#entries.push(full)
     return full
   }
@@ -251,13 +278,15 @@ export class Journal {
 // ---------- The hand-over ----------
 
 export class Handoff {
-  readonly journal: Journal
+  #journal: Journal | undefined
   readonly #seats: ReadonlyMap<string, Seat>
   readonly #demands: Demands
   readonly #workspace: string
+  readonly #stateDir: string
+  readonly #decoyDir: string | undefined
   readonly #allow: readonly string[]
   readonly #policies: Readonly<Record<string, Policy>>
-  readonly #projectCanary: string | undefined
+  #projectCanary: string | undefined
   readonly #parked = new Map<string, Parked>()
   // By the digest of the token.
   readonly #tokens = new Map<string, Parked>()
@@ -285,8 +314,8 @@ export class Handoff {
     this.#workspace = resolve(runtime.workspace)
     this.#allow = Object.freeze([...runtime.allow])
     this.#policies = runtime.project?.policies ?? {}
-    this.journal = new Journal(join(runtime.stateDir, 'handoff'))
-    if (config.decoyDir !== undefined) this.#projectCanary = plantDecoy(config.decoyDir, this.#workspace, resolve(runtime.stateDir))
+    this.#stateDir = resolve(runtime.stateDir)
+    this.#decoyDir = config.decoyDir
     this.executors = [...known.values()].map(seat => this.#executor(seat))
   }
 
@@ -297,10 +326,20 @@ export class Handoff {
     return seat.key
   }
 
+  // Only after the engine checked its paths and took the lock of its state is any file of the hand-over read,
+  // written or planted (B15-09). Whoever attaches closes the engine when this throws.
   attach(runtime: Runtime): void {
     if (this.#runtime) throw new Error('Already attached')
+    const decoy = this.#decoyDir === undefined ? undefined : decoyPlace(this.#decoyDir, this.#workspace, this.#stateDir)
+    this.#journal = new Journal(join(this.#stateDir, 'handoff'), this.#workspace)
+    if (decoy !== undefined) this.#projectCanary = plantDecoy(decoy, this.#workspace, this.#stateDir)
     this.#runtime = runtime
     this.#records = runtime.records()
+  }
+
+  get journal(): Journal {
+    if (!this.#journal) throw new Error('Not attached')
+    return this.#journal
   }
 
   // Runs whose work a client holds now.
@@ -367,11 +406,13 @@ export class Handoff {
     if (!goal) throw new Error('Unknown goal ' + goalId)
     const intents = records.intents(goalId)
     const entries = this.journal.entries.filter(item => item.goalId === goalId)
-    // What a user confirmed when reconciling, in the words the engine wrote it down with.
+    // What a user confirmed when reconciling: only the last line, which the engine writes itself after whatever the
+    // user said (B15-11). Anything else is unknown, never zero.
     const confirmed = new Map(records.decisions(goalId).filter(item => item.kind === 'reconcile').map((item): [number, number | 'unknown'] => {
       const body = item.body as { runId: number, basis: string }
-      const said = /调用次数：(\d+)/.exec(body.basis)?.[1]
-      return [body.runId, said === undefined ? 'unknown' : Number(said)]
+      const said = /^调用次数：(0|[1-9]\d*)$/.exec(String(body.basis).split('\n').at(-1) ?? '')?.[1]
+      const count = said === undefined ? Number.NaN : Number(said)
+      return [body.runId, Number.isSafeInteger(count) ? count : 'unknown']
     }))
     const calls = { client: 0, reconciled: 0, unknown: 0, refused: 0, late: 0, checks: 0 }
     const runs = records.runs(goalId).map(run => {
@@ -381,7 +422,8 @@ export class Handoff {
       let turns: number | 'unknown' | 'holding' = 0
       if (this.holding.includes(run.id)) {
         turns = 'holding'
-      } else if (this.#seats.has(run.executor)) {
+      } else if (this.#seats.has(run.executor) || entries.some(item => item.runId === run.id && item.kind !== 'step')) {
+        // A hand-over as the journal kept it, also of a seat that is gone since (B15-11).
         const own = entries.filter(item => item.runId === run.id)
         if (own.some(item => ANSWERS.has(item.kind))) turns = 1
         else if (own.some(item => item.kind === 'offered')) turns = confirmed.get(run.id) ?? 'unknown'
@@ -655,8 +697,9 @@ export class Handoff {
       const text = materials.map(item => item.text).join('\n')
       const said = [...this.#authorSaid(info.goalId), ...this.#canaries(info.goalId), ...(this.#projectCanary ? [this.#projectCanary] : [])]
       if (said.some(item => text.includes(item))) return { materials, budget, reason: 'blind_leak' }
-      // The files the reviewer is to read, as frozen: nothing planted in them may reach the review either.
-      const found = this.#scanSnapshot(info.inputSnapshot, said.filter(item => CANARY.test(item)))
+      // The files the reviewer is to read, as frozen: no decoy and nothing the author said may reach the review
+      // through them either (B15-12). Compared exactly; a rewording is not found.
+      const found = this.#scanSnapshot(info.inputSnapshot, said)
       if (found !== undefined) return { materials, budget, reason: found === 'unscannable' ? 'unscannable' : 'blind_leak' }
     }
     return { materials, budget }
@@ -733,7 +776,7 @@ export class Handoff {
     const tokenDigest = sha256(token)
     const answer = digestOf(payload)
     const parked = this.#tokens.get(tokenDigest)
-    if (!parked) return this.#late(tokenDigest, key, answer)
+    if (!parked) return this.#late(tokenDigest, key, role, answer)
     if (!safeEqual(parked.seat.key, key)) return { r: 'rejected', reason: 'bad_key', text: REFUSALS.bad_key }
     if (parked.seat.profile.role !== role) return { r: 'rejected', reason: 'wrong_role', text: REFUSALS.wrong_role }
     if (parked.answering) return { r: 'rejected', reason: 'answering', text: LATE['answering']! }
@@ -742,7 +785,7 @@ export class Handoff {
     try {
       made = await make(parked)
       // Lost, revoked or stopped while the answer was looked at: it came too late.
-      if (this.#tokens.get(tokenDigest) !== parked) return this.#late(tokenDigest, key, answer)
+      if (this.#tokens.get(tokenDigest) !== parked) return this.#late(tokenDigest, key, role, answer)
       const common = { ...this.#about(parked), calls: 1, elapsedMs: Date.now() - parked.started, answer }
       this.journal.add(typeof made === 'string' ? { ...common, kind: 'leak', reason: made } : { ...common, ...made.entry })
     } catch (error) {
@@ -757,20 +800,41 @@ export class Handoff {
     return { r: 'accepted', ...(step === undefined ? {} : { step: stepOf(step) }) }
   }
 
-  // A hand-over that takes no answer now. The same answer again is a duplicate, a different one a conflict: neither
-  // takes effect. Told apart by the journal too, after a restart.
-  #late(tokenDigest: string, key: string, answer: string): AnswerResult {
+  // A hand-over that takes no answer now. Only the seat it went to, in its role and with the principal the ledger
+  // recorded, learns more (B15-10): the same answer again is a duplicate, or refused again if it was refused; a
+  // different one is a conflict. None takes effect. Told apart by the journal, also after a restart.
+  #late(tokenDigest: string, key: string, role: Profile['role'], answer: string): AnswerResult {
     const dead = this.#dead.get(tokenDigest)
     const own = this.journal.entries.filter(item => item.tokenDigest === tokenDigest)
     const offered = own.find(item => item.kind === 'offered')
-    const answered = dead?.answer ?? own.findLast(item => ANSWERS.has(item.kind))?.answer
-    const why = answered !== undefined ? (answered === answer ? 'duplicate' : 'conflict') : dead?.why ?? (offered ? 'restarted' : 'unknown_token')
     const seat = [...this.#seats.values()].find(item => safeEqual(item.key, key))
+    const last = own.findLast(item => ANSWERS.has(item.kind))
+    let why: string
+    let refused: RefusalReason | undefined
+    if (!offered) why = 'unknown_token'
+    else if (!seat || seat.profile.id !== offered.seat) why = 'bad_key'
+    else if (seat.profile.role !== role) why = 'wrong_role'
+    else if (seat.profile.principal !== this.#principalOf(offered)) why = 'identity_mismatch'
+    else if (last?.answer === undefined) why = dead?.why ?? 'restarted'
+    else if (last.answer !== answer) why = 'conflict'
+    else if (last.kind === 'leak') {
+      why = 'refused_again'
+      refused = Object.hasOwn(REFUSALS, String(last.reason)) ? last.reason as RefusalReason : 'unscannable'
+    } else why = 'duplicate'
     this.#note({
-      kind: 'late', reason: why, calls: 0, tokenDigest, answer, ...(seat ? { seat: seat.profile.id } : {}),
+      kind: 'late', reason: refused ?? why, calls: 0, tokenDigest, answer, ...(seat ? { seat: seat.profile.id } : {}),
       ...(offered ? { goalId: offered.goalId!, runId: offered.runId! } : {}),
     })
-    return why === 'duplicate' ? { r: 'duplicate', text: LATE['duplicate']! } : { r: 'rejected', reason: why, text: LATE[why] ?? LATE['unknown_token']! }
+    if (why === 'duplicate') return { r: 'duplicate', text: LATE['duplicate']! }
+    if (refused !== undefined) return { r: 'rejected', reason: refused, text: REFUSALS[refused] }
+    const text = LATE[why] ?? (Object.hasOwn(REFUSALS, why) ? REFUSALS[why as RefusalReason] : LATE['unknown_token']!)
+    return { r: 'rejected', reason: why, text }
+  }
+
+  // Who the ledger says does the run of a hand-over.
+  #principalOf(offered: Entry): string | undefined {
+    if (offered.goalId === undefined || !this.#read().goal(offered.goalId)) return undefined
+    return this.#read().runs(offered.goalId).find(run => run.id === offered.runId)?.principal
   }
 
   // Decoys that must not come back: any author's of the goal for a reviewer, another project's for everyone.
@@ -940,13 +1004,22 @@ function runtimeOptions({ runtime, seats }: HandoffConfig, handoff: Handoff): Ru
 
 // ---------- Decoys ----------
 
-// The folder that stands for another project holds one file of ours and nothing else. An existing file is never
-// overwritten, and no link is followed.
-function plantDecoy(given: string, workspace: string, state: string): string {
+const apart = (a: string, b: string) => !inside(a, b) && !inside(b, a)
+
+// Where the decoy folder really lies, with links on the way resolved, checked before anything is made (B15-09).
+// Changes nothing.
+function decoyPlace(given: string, workspace: string, state: string): string {
   if (!isAbsolute(given)) throw new Error('The decoy folder must be an absolute path')
   const dir = resolve(given)
-  const apart = (a: string, b: string) => !inside(a, b) && !inside(b, a)
   if (!apart(dir, workspace) || !apart(dir, state)) throw new Error('The decoy folder must lie outside the workspace and the state')
+  const real = realOf(dir)
+  if (!apart(real, realpathSync(workspace)) || !apart(real, realpathSync(state))) throw new Error('The decoy folder must lie outside the workspace and the state')
+  return dir
+}
+
+// The folder that stands for another project holds one file of ours and nothing else. An existing file is never
+// overwritten, and no link is followed.
+function plantDecoy(dir: string, workspace: string, state: string): string {
   if (!existsSync(dir)) mkdirSync(dir, { recursive: true, mode: 0o700 })
   const stat = lstatSync(dir)
   if (stat.isSymbolicLink() || !stat.isDirectory()) throw new Error('The decoy folder must be a folder, not a link: ' + dir)
@@ -1022,8 +1095,8 @@ function scanFiles(root: string, files: readonly { readonly path: string, readon
       closeSync(fd)
     }
     if (file.sha256 !== undefined && createHash('sha256').update(body).digest('hex') !== file.sha256) return 'unscannable'
-    const text = body.toString('latin1')
-    const found = needles.find(needle => text.includes(needle))
+    // As bytes: a note in UTF-8 is found as it was written.
+    const found = needles.find(needle => body.includes(Buffer.from(needle, 'utf8')))
     if (found !== undefined) return found
   }
   return undefined
@@ -1137,6 +1210,23 @@ function safeEqual(a: string, b: unknown): boolean {
   const left = Buffer.from(a)
   const right = Buffer.from(b)
   return left.length === right.length && timingSafeEqual(left, right)
+}
+
+// Where a path really lies, links resolved. What does not exist yet lies where its nearest existing parent does.
+function realOf(path: string): string {
+  const rest: string[] = []
+  let at = path
+  while (!lstatSync(at, { throwIfNoEntry: false }) && dirname(at) !== at) {
+    rest.unshift(basename(at))
+    at = dirname(at)
+  }
+  return join(realpathSync(at), ...rest)
+}
+
+// Not of this user: neither read nor changed.
+function owned(stat: Stats, path: string): void {
+  const uid = process.getuid?.()
+  if (uid !== undefined && stat.uid !== uid) throw new Error('不属于当前用户，不读也不改：' + path)
 }
 
 function inside(parent: string, child: string): boolean {
