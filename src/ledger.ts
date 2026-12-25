@@ -948,8 +948,7 @@ export class Ledger {
     const held = holdOn(state, intent.purpose)
     if (held) return { v: 'wait', ...held }
     if (ticket === 'needs_human') return { v: 'wait', reason: 'ticket_paused', questions: [] }
-    // Finding out a fact is not held back by other questions that must be settled before work begins. They would wait for each other.
-    const blockers = check.r === 'blocked' ? check.blockers.filter(item => item.targeted || intent.purpose !== 'check') : []
+    const blockers = check.r === 'blocked' ? check.blockers.filter(item => item.targeted || intent.purpose !== 'check' || forbids(state, item.question, intent.work.root)) : []
     if (blockers.length > 0) return { v: 'wait', reason: 'blocked', questions: blockers.map(item => ref(item.question)) }
     return { v: 'ok' }
   }
@@ -1497,11 +1496,7 @@ export class Ledger {
       const { intents, runs, active } = this.#queue(goal)
       const questions = state.questions.filter(item => item.lifecycle === 'active')
       const held = holdOn(state)
-      const last = runs.findLast(run => {
-        const intent = intents.find(item => item.id === run.intentId)!
-        return intent.purpose === 'review' && intent.definition.candidate === state.candidate.snapshotId && run.applied === 'none' && !run.retracted
-      })
-      const review = last && intents.find(item => item.id === last.intentId)!
+      const { run: last, intent: review } = lastReview(intents, runs, state.candidate.snapshotId) ?? {}
       // Whatever has to be settled before work begins has to be settled before its result is handed over.
       const basis = closureOf(state, [...questions.filter(({ origin }) => (origin.from === 'criterion'
         ? state.criteria.some(item => item.criterionId === origin.criterionId && item.required)
@@ -2034,11 +2029,30 @@ function checkFault(state: GoalState, question: Question, proposal: Proposal, ex
   return usesSnapshot(question) && state.candidate.snapshotId === null ? 'candidate_required' : undefined
 }
 
-// A review whose basis is gone, such as the permissions of that time, may be made again. It is then other
-// work than the one it replaces, and that one still counts as made.
+// The last review of this candidate whose result counts. Older ones never stand in for it.
+function lastReview(intents: readonly Intent[], runs: readonly Run[], candidate: string | null): { readonly run: Run, readonly intent: Intent } | undefined {
+  const done = runs.flatMap(run => {
+    const intent = intents.find(item => item.id === run.intentId)!
+    return intent.purpose === 'review' && intent.definition.candidate === candidate && run.applied === 'none' && !run.retracted ? [{ run, intent }] : []
+  })
+  return done.at(-1)
+}
+
+// Checks do not wait for facts and choices that must be settled before work begins: facts would wait for each
+// other, and a choice for the fact it rests on. A permission for the whole goal holds them back as well,
+// unless that question itself rests on what is being checked.
+function forbids(state: GoalState, question: QuestionRef, root: QuestionRef): boolean {
+  const { origin } = find(state, question.questionId)!
+  return origin.from === 'registered' && origin.spec.kind === 'authorization' && !closureOf(state, [question]).has(root.questionId)
+}
+
+// Once the basis of the last review is gone, such as the permissions of that time or a choice that was withdrawn,
+// the candidate may be reviewed again. That is other work than the reviews before it, which still count as made.
 function renewed(draft: Draft, identity: string): string {
-  const old = draft.intents.find(item => item.context.identity === identity && item.status === 'done' && standing(draft, item) === 'counts'
-    && startCheck(draft.goal.state, item.work).r === 'stale_intent')
+  const { state } = draft.goal
+  const last = lastReview(draft.intents, draft.runs, state.candidate.snapshotId)
+  if (!last || startCheck(state, last.intent.work).r !== 'stale_intent') return identity
+  const old = draft.intents.find(item => item.context.identity === identity && item.status === 'done' && standing(draft, item) === 'counts')
   return old ? renewed(draft, digestOf({ identity, renews: old.id })) : identity
 }
 

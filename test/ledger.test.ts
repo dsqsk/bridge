@@ -1871,6 +1871,17 @@ test('L18 replay covers results applied later, reconciled, carried, retracted an
   assert.equal(b.ledger.goal(GOAL)?.version, b.ledger.events(GOAL).length)
 })
 
+test('B14 a review no longer carries a candidate that turns out to come from files nobody knows', t => {
+  const b = running(t)
+  deliver(b, 's1')
+  const reviewed = begin(b, reviewOf(b, 'critic', { requires: [FORMAT] }))
+  done(b.ledger.report(reviewed.runId, { verdict: 'pass' }))
+  assert.deepEqual(b.ledger.examine(GOAL)!.review, { runId: reviewed.runId, verdict: 'pass', faults: [] })
+  const again = begin(b, work({ root: current(b, 'q-acc-export'), operation: '同样的内容' }))
+  done(b.ledger.report(again.runId, { snapshot: { id: 's1', base: '手工改过' } }))
+  assert.deepEqual(b.ledger.examine(GOAL)!.review?.faults, ['lineage_unknown'])
+})
+
 test('B14 new measurement conditions reopen facts that rest on each other as one change that can be replayed', t => {
   const b = bench(t)
   b.ok(create())

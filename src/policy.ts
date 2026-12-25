@@ -156,11 +156,17 @@ function next(seats: Seats, view: View): readonly Proposal[] {
   const rejected = onCandidate('acceptance').filter(run => run.report?.record?.observations.some(item => item.result === 'fail'))
   if (rejected.length > 0) return write(rejected.map(run => run.id))
 
-  // A review counts only as long as its basis does, and for the choices it was made under. The answer about its
-  // own objection is not one of them.
-  const last = onCandidate('review').filter(run => startCheck(state, intentOf(run).work).r !== 'stale_intent' && requires.every(item => item.questionId.startsWith(`ask:${run.id}.`)
-    || intentOf(run).work.requires.some(other => other.questionId === item.questionId && other.version === item.version))).at(-1)
-  if (!last) return review()
+  // Only the last review of these files can count, and only while its basis does and for the choices it was made
+  // under. The answer about its own objection is not one of them.
+  const last = runs.findLast(run => (run.applied === 'applied' || run.applied === 'none') && !run.retracted
+    && intentOf(run).purpose === 'review' && intentOf(run).definition.candidate === candidate)
+  const counts = last && startCheck(state, intentOf(last).work).r !== 'stale_intent' && requires.every(item => item.questionId.startsWith(`ask:${last.id}.`)
+    || intentOf(last).work.requires.some(other => other.questionId === item.questionId && other.version === item.version))
+  // A choice that is still to be made would call for yet another review.
+  const undecided = active.some(({ ref, origin }) => origin.from === 'registered' && origin.spec.kind === 'tradeoff' && origin.spec.impact === 'delivery'
+    && questionStatus(state, ref) !== 'closed')
+  if (last && !counts && undecided) return retries
+  if (!last || !counts) return review()
   if (last.report?.verdict === 'revise') return write([last.id])
   if (last.report?.verdict !== 'dispute') return []
   if (answerAbout(last, 'revise')) return write([last.id])

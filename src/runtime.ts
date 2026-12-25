@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { link, mkdir, readdir, readFile, realpath, rm, writeFile } from 'node:fs/promises'
+import { link, mkdir, readdir, readFile, readlink, realpath, rm, writeFile } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { createManifest, sealManifest, verifyManifest, type Issue, type Manifest, type Verification } from './artifacts.ts'
 import { Unconfirmed, type Executor, type Work } from './core/executor.ts'
@@ -474,14 +474,17 @@ export class Runtime {
     for (let attempt = 0; ; attempt++) {
       this.#open()
       const examination = ledger.examine(goalId)!
+      const writers = () => this.#store.unended().filter(item => item.access === 'write').map(item => item.id)
+      const before = writers()
       const audits = []
       for (const proof of examination.evidence) audits.push(await this.#audit(proof))
       const { snapshotId } = examination.goal.state.candidate
       const workspace = snapshotId === null ? [] : await this.#differences(snapshotId)
       // From here on nothing is awaited. Commands of users do not queue, so they may have come in between.
       this.#open()
-      if (ledger.goal(goalId)!.version === examination.goal.version) {
-        const writing = this.#store.unended().filter(item => item.access === 'write').map(item => item.id)
+      // A lost writer that a user confirmed as ended meanwhile may have written after the files were compared.
+      const writing = writers()
+      if (ledger.goal(goalId)!.version === examination.goal.version && before.every(id => writing.includes(id))) {
         const queuedWrites = this.#store.unfinishedWrites().filter(id => !writing.includes(id))
         return assess(examination, { audits, workspace, writing, queuedWrites })
       }
@@ -1114,7 +1117,9 @@ async function realOf(path: string): Promise<string> {
     return await realpath(path)
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT' || dirname(path) === path) throw error
-    return join(await realOf(dirname(path)), basename(path))
+    // A link to what does not exist yet. Links in a circle have failed above with another error.
+    const target = await readlink(path).catch(() => undefined)
+    return target === undefined ? join(await realOf(dirname(path)), basename(path)) : realOf(resolve(dirname(path), target))
   }
 }
 

@@ -42,7 +42,15 @@ export function termsFault(text: string | undefined, inputs: Inputs | undefined,
   if (!terms) return '授权条款无法识别'
   if (now >= terms.until) return '授权已过期'
   if (!inputs) return '检查器没有说明要读什么'
-  const path = inputs.read.find(item => !terms.read.some(scope => covers(scope, item)))
+  const allowed = (item: string) => {
+    try {
+      const path = normalize(item)
+      return terms.read.some(scope => covers(scope, path))
+    } catch {
+      return false
+    }
+  }
+  const path = inputs.read.find(item => !allowed(item))
   if (path !== undefined) return '授权不包括文件 ' + path
   const sample = inputs.samples.find(item => !terms.samples.includes(item))
   return sample === undefined ? undefined : '授权不包括样例 ' + sample

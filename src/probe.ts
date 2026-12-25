@@ -244,11 +244,12 @@ export function createProbe(options: ProbeOptions): Probe {
         const wanted = own.flatMap(({ spec }) => (spec.samples ?? [undefined]).map(sample => ({ check: spec.name, sample })))
         const present = own.length === definition.checks?.length
         expect(present && same(evidence.specs.map(item => item.digest), own.map(item => item.digest)), '检查规格已变')
+        expect(same(evidence.samples.map(item => item.id).sort(), unique(own.flatMap(({ spec }) => spec.samples ?? [])).sort()), '材料没有写明全部样例')
         expect(evidence.samples.every(item => same(conditionsOf(item), samples.has(item.id) ? conditionsOf(samples.get(item.id)!) : null)), '样例已变')
         expect(same(wanted.map(item => [item.check, item.sample ?? null]), seen.map(item => [item.check, item.sample ?? null])), '材料没有包括全部检查和样例')
         const judged = seen.map(item => {
           const spec = specs.get(item.check)?.spec
-          return spec === undefined ? undefined : judge(spec.rule, item.measured) ? 'pass' : 'fail'
+          return spec === undefined || ![spec.rule.kind, 'damaged'].includes(item.measured.kind) ? undefined : judge(spec.rule, item.measured) ? 'pass' : 'fail'
         })
         expect(seen.every((item, index) => judged[index] === item.result)
           && cited.every(item => seen[item.seq - 1]?.check === item.check && judged[item.seq - 1] === item.result), '按现在的规格重新判定，结论不同')
@@ -418,11 +419,16 @@ function total({ where, of }: Extract<Rule, { kind: 'rows' }>, rows: readonly Ro
     const value = field(row, of.field, index)
     if (typeof value !== 'number' || !Number.isFinite(value)) throw new Damaged(`第 ${index + 1} 条的 ${of.field} 不是有限的数`)
     return value
-  }).sort((a, b) => a - b)
+  })
   if (of.op !== 'sum' && values.length === 0) throw new Unclear(`检查 ${check} 没有符合条件的数据`)
-  const value = of.op === 'sum' ? values.reduce((sum, item) => sum + item, 0)
-    : of.op === 'min' ? values[0]! : of.op === 'max' ? values.at(-1)! : values[Math.ceil(values.length * 95 / 100) - 1]!
-  if (Math.abs(value) > Number.MAX_SAFE_INTEGER) throw new Damaged('合计超出可精确表示的范围')
+  // Too large on the way is as bad as in the end: what was added there may be lost.
+  const add = (sum: number, item: number) => {
+    if (Math.abs(sum + item) > Number.MAX_SAFE_INTEGER) throw new Damaged('合计超出可精确表示的范围')
+    return sum + item
+  }
+  const sorted = [...values].sort((a, b) => a - b)
+  const value = of.op === 'sum' ? values.reduce(add, 0)
+    : of.op === 'min' ? sorted[0]! : of.op === 'max' ? sorted.at(-1)! : sorted[Math.ceil(sorted.length * 95 / 100) - 1]!
   return { kind: 'rows', rows: kept.length, value }
 }
 

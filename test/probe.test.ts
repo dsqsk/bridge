@@ -16,6 +16,7 @@ import {
 } from '../src/probe.ts'
 import { assess } from '../src/readiness.ts'
 import { Runtime, type Checker, type Inconclusive, type NewGoal, type ProjectOptions } from '../src/runtime.ts'
+import { openDatabase } from '../src/store.ts'
 import { termsFault } from '../src/terms.ts'
 import { answer, confirmed, goal, mock, project, recordOf, type Mock, type Turn } from './fixtures/project.ts'
 
@@ -142,6 +143,8 @@ test('P7 P19 each rule gives the figure it promises, and says so when it cannot'
     ['a number too large to be one', { kind: 'value', pointer: '', equals: null }, '1e400'],
     ['the same further down', { kind: 'value', pointer: '/a', equals: [null] }, '{"a":[1e400]}'],
     ['a number that is read as another one', { kind: 'value', pointer: '', equals: 1 }, '9007199254740993'],
+    // Each number is exact and so is the end, but the 1 is lost on the way.
+    ['a sum too large on the way', rows({ op: 'sum', field: 'ms' }, 0), lines(...[-9007199254740990, -9007199254740990, 1, 9007199254740990, 9007199254740990].map(ms => ({ ms })))],
     ['too large a sum', rows({ op: 'sum', field: 'ms' }, 0), '{"ms":9007199254740991}\n{"ms":9007199254740991}\n'],
   ]
   for (const [name, rule, body] of broken) {
@@ -212,6 +215,8 @@ test('P3 nothing a checker relies on may lie in the workspace, not even through 
   const within = join(where.workspace, 'trace')
   writeFileSync(within, TRACE)
   const byLink = join(where.base, 'link')
+  const nowhere = join(where.base, 'nowhere')
+  symlinkSync(join('workspace', 'later'), nowhere)
   symlinkSync(where.workspace, byLink)
   // The check never gets the path of the workspace, so only the engine can notice.
   const begin = (path: string, evidenceDir = where.evidenceDir) => {
@@ -219,7 +224,7 @@ test('P3 nothing a checker relies on may lie in the workspace, not even through 
     assert.deepEqual(checker.detached, ['slow'])
     return start(t, where, { checkers: [checker] })
   }
-  for (const [path, evidence] of [[within], [join(byLink, 'trace')], [trace.path, join(where.workspace, 'new', 'evidence')], [trace.path, join(byLink, 'evidence')]] as const) {
+  for (const [path, evidence] of [[within], [join(byLink, 'trace')], [trace.path, join(where.workspace, 'new', 'evidence')], [trace.path, join(byLink, 'evidence')], [trace.path, nowhere]] as const) {
     await assert.rejects(begin(path, evidence), /must not keep .* in the workspace/)
   }
   await begin(trace.path)
@@ -345,6 +350,10 @@ test('P11 P26 terms that cannot be read exactly allow nothing', () => {
   assert.equal(termsFault(terms({ until: '2026-12-25T00:00:00Z' }), inputs, now), '授权已过期')
   assert.equal(termsFault(terms({ read: [] }), inputs, now), '授权不包括文件 src/a')
   assert.equal(termsFault(terms({ read: ['sr'] }), inputs, now), '授权不包括文件 src/a')
+  for (const path of ['src/../secret', '/etc/passwd', '../x']) {
+    assert.equal(termsFault(terms({ read: ['.'] }), { ...inputs, read: [path] }, now), path === 'src/../secret' ? undefined : '授权不包括文件 ' + path)
+    assert.equal(termsFault(terms(), { ...inputs, read: [path] }, now), '授权不包括文件 ' + path)
+  }
   assert.equal(termsFault(terms({ samples: [] }), inputs, now), '授权不包括样例 s')
   assert.equal(termsFault(terms(), undefined, now), '检查器没有说明要读什么')
 })
@@ -690,6 +699,10 @@ test('P10 the audit names every difference between record, material and what is 
   assert.match((await again({ samples: ['books'] }).audit(subject)).faults.join(), /规格已变.*没有包括全部/)
   assert.match((await again({ name: 'other' }).audit(subject)).faults.join(), /规格已变/)
   assert.match((await again({}, [{ ...samples[0]!, baseline: 'missing' }, samples[1]!]).audit(subject)).faults.join(), /样例已变/)
+  // Another kind of rule cannot judge what this one measured, but that is not a broken file.
+  const text = createProbe({ id: 'probe', specs: [{ name: 'refunds', version: 2, candidate: FILE, rule: { kind: 'text' } }], evidenceDir: where.evidenceDir })
+  assert.match((await text.audit(subject)).faults.join(), /规格已变/)
+  assert.doesNotMatch((await text.audit(subject)).faults.join(), /格式无法识别/)
   const [name] = readdirSync(where.evidenceDir)
   const path = join(where.evidenceDir, name!)
   const body = readFileSync(path, 'utf8')
@@ -706,6 +719,7 @@ test('P10 the audit names every difference between record, material and what is 
   // Also where the question cites only the observation that is right.
   assert.match(await forge(body.replace('"result":"fail"', '"result":"pass"'), 1), /结论不同/)
   assert.match(await forge(body.replace('probe/1', 'probe/0')), /检查程序的版本已变/)
+  assert.match(await forge(JSON.stringify({ ...JSON.parse(body) as object, samples: [] })), /没有写明全部样例/)
   assert.match(await forge('{"format":"bridge-probe/1"}'), /无法识别/)
   rmSync(path)
   assert.match((await probe.audit(subject)).faults.join(), /缺失或被改动/)
@@ -778,9 +792,9 @@ test('P12 F2 P17 facts are measured again under new conditions, those that rest 
 
 test('P17 a result measured under the old conditions does not count, wherever it waits', async t => {
   const where = dirs(t)
-  const measured: unknown[] = []
+  const measured: string[] = []
   let act: (() => void) | undefined
-  const checker = during(standard(where), claim => { measured.push(claim.definition.measurement); act?.(); act = undefined })
+  const checker = during(standard(where), claim => { measured.push(claim.work.root.questionId + JSON.stringify(claim.definition.measurement)); act?.(); act = undefined })
   const bench = await start(t, where, { checkers: [checker] })
   await create(bench)
   // While it runs.
@@ -794,8 +808,7 @@ test('P17 a result measured under the old conditions does not count, wherever it
   register(bench, { questionId: 'two' })
   measure(bench, { on: 'hot' })
   await drain(bench)
-  assert.equal(measured.filter(item => JSON.stringify(item) === '{"on":"warm"}').length >= 1, true)
-  assert.deepEqual(measured.at(-1), { on: 'hot' })
+  assert.deepEqual(measured.filter(item => item.startsWith('two')), ['two{"on":"hot"}'])
   await ready(bench)
 })
 
@@ -872,6 +885,55 @@ test('P13 P22 a review made under other permissions is made again, once for each
   allow(bench, 5, undefined, [{ permission: 'read:trace', state: 'granted' }, { permission: 'other', state: 'granted' }])
   assert.deepEqual(await drain(bench), [])
   await ready(bench)
+})
+
+test('P22 a choice that is withdrawn leads to one more review, whatever the last one said', async t => {
+  for (const said of ['pass', 'revise'] as const) {
+    const bench = await start(t, dirs(t), { reviewer: [verdict('pass'), verdict(said), verdict('pass'), verdict('pass')] })
+    await create(bench)
+    await drain(bench)
+    tradeoff(bench, 'format')
+    send(bench, answer('format', 'a'))
+    assert.equal((await bench.runtime.step()).status, 'run_reported')
+    send(bench, { kind: 'withdraw', goalId: 'g', goalRevision: 1, target: { questionId: 'format', version: 1 } })
+    // The first review passed without that choice, but the last one is what counts.
+    assert.ok((await gaps(bench)).includes('review_not_current'))
+    await drain(bench)
+    assert.deepEqual([bench.author.works.length, bench.reviewer.works.length], [1, 3], said)
+    await ready(bench)
+    // Nothing is reviewed while a choice is being made again.
+    tradeoff(bench, 'colour')
+    assert.deepEqual(await drain(bench), [])
+    send(bench, answer('colour', 'a'))
+    await drain(bench)
+    assert.equal(bench.reviewer.works.length, 4)
+    await ready(bench)
+    reopen(bench, 'colour')
+    assert.deepEqual(await drain(bench), [])
+    await bench.runtime.close()
+  }
+})
+
+test('P11 a permission for the whole goal holds back checks too, but nothing waits in a circle', async t => {
+  const bench = await start(t, dirs(t))
+  await create(bench, { authority: { version: 1, holds: [], perms: [{ permission: 'env', state: 'denied' }] } })
+  register(bench, { questionId: 'may', kind: 'authorization', impact: 'start', permission: 'env', expectedChecks: [] })
+  register(bench, { questionId: 'peak' })
+  assert.deepEqual(await drain(bench), [])
+  allow(bench, 2, undefined, [{ permission: 'env', state: 'granted' }])
+  await drain(bench)
+  assert.equal((await evidenceOf(bench, 'peak')).length, 1)
+  await ready(bench)
+  // A choice, or a permission, that rests on the fact cannot come before it.
+  for (const kind of ['tradeoff', 'authorization'] as const) {
+    const other = await start(t, dirs(t))
+    await create(other)
+    register(other, { questionId: 'peak', impact: 'start' })
+    register(other, kind === 'tradeoff' ? { questionId: 'pick', kind, impact: 'start', dependsOn: ['peak'], expectedChecks: [], options: ['a', 'b'] }
+      : { questionId: 'pick', kind, impact: 'start', dependsOn: ['peak'], expectedChecks: [], permission: 'env' }, kind === 'tradeoff' ? { a: '甲', b: '乙' } : {})
+    assert.equal((await other.runtime.step()).status, 'run_reported', kind)
+    assert.equal((await evidenceOf(other, 'peak')).length, 1, kind)
+  }
 })
 
 test('P12 F5 P13 an objection of the reviewer is a gap although nothing else is missing', async t => {
@@ -963,6 +1025,34 @@ test('P25 evidence nobody rests on does not hold up the delivery, but is shown',
   }
 })
 
+test('P25 bad evidence counts exactly where the delivery rests on it', async t => {
+  const plain: Checker = { id: 'plain', checks: ['nice'], detached: ['nice'], run: async claim => recordOf(claim, [['nice', true]]) }
+  // A fact the delivery rests on through another one.
+  const bench = await start(t, dirs(t), { checkers: [standard(dirs(t)), plain] })
+  await create(bench)
+  register(bench, { questionId: 'below', expectedChecks: ['nice'], impact: 'none' })
+  register(bench, { questionId: 'peak', dependsOn: ['below'] })
+  await drain(bench)
+  const found = await bench.runtime.verifyGoal('g')
+  assert.deepEqual(found.gaps.map(item => [item.kind, item.question?.questionId]), [['evidence_unverifiable', 'below']])
+
+  // A criterion that is not required, checked by a policy that cares about it.
+  const where = dirs(t)
+  const checkers = [standard(where), plain]
+  const inner = createPolicy({ author: 'author', reviewer: 'reviewer', checkers })
+  const policy: Policy = { ask: inner.ask, next: view => {
+    const planned = inner.next(view)
+    const question = view.state.questions.find(item => item.origin.from === 'criterion' && item.origin.criterionId === 'nice')!
+    if (planned.length > 0 || view.state.candidate.snapshotId === null || question.evidence.length > 0) return planned
+    return [{ purpose: 'acceptance', executor: 'plain', access: 'read', root: question.ref, checks: ['nice'], branch: { id: 'nice', sourceSnapshotId: view.state.candidate.snapshotId } }]
+  } }
+  const other = await start(t, where, { checkers, over: { policies: { p1: policy } } })
+  await create(other, { criteria: [criterion(), criterion('nice', { required: false })] })
+  await drain(other)
+  assert.equal((await evidenceOf(other, 'q-acc-nice')).length, 1)
+  assert.match((await ready(other)).unverified.join(), /q-acc-nice 的证据.*无法复核/)
+})
+
 test('P18 a goal is not called ready while something moves', async t => {
   const where = dirs(t)
   let act: (() => void) | undefined
@@ -1047,8 +1137,16 @@ test('P18 a writer that was lost keeps every goal from being ready until a user 
   await running
   await bench.runtime.close()
   await step
-  bench = await start(t, where)
+  // Confirmed in the middle of a judgement, which has compared the files already: judged once more.
+  const inner = standard(where)
+  let act: (() => void) | undefined
+  let audits = 0
+  bench = await start(t, where, { checkers: [{ ...inner, audit: async subject => { audits++; const found = await inner.audit(subject); act?.(); return found } }] })
   assert.deepEqual(await gaps(bench), ['write_unfinished'])
+  act = () => { act = undefined; assert.equal(bench.runtime.reconcile('kun', 'rec', { assignmentId: 't/1' }, confirmed).outcome, 'accepted') }
+  audits = 0
+  assert.equal((await bench.runtime.verifyGoal('g')).ready, true)
+  assert.equal(audits, 2)
 })
 
 test('P14 P21 a policy can neither open the workspace to a check without access, nor pose as a checker, nor use the reserve', async t => {
@@ -1100,6 +1198,12 @@ test('P8 two branches rest on one observation, across a restart, and each keeps 
   const outcome = register(bench, { questionId: 'b', kind: 'hypothesis', permission: 'try:b' })
   assert.deepEqual([outcome.refused, outcome.intents.length], [[], 2])
   const { waiting, evidence } = await briefOf(bench)
+  // Kept with the work, not only in the engine.
+  await bench.runtime.close()
+  const store = openDatabase(join(where.stateDir, 'bridge.db'))
+  const kept = store.sql.prepare(`SELECT context FROM intents WHERE purpose = 'work' ORDER BY seq`).all().map(row => (JSON.parse(String(row['context'])) as Intent['context']).reports)
+  store.close()
+  assert.deepEqual(kept, [[1], [1]])
   // What was seen does not open the branch that is not allowed, and is still one piece of evidence.
   assert.deepEqual(waiting.map(item => item.reason), ['unsupported', 'blocked'])
   assert.deepEqual(evidence.map(item => [item.question.questionId, item.materialDigest]), [['seen', digest]])
