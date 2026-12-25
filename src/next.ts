@@ -1,7 +1,7 @@
-import { spawn } from 'node:child_process'
 import { join } from 'node:path'
-import { fileURLToPath } from 'node:url'
-import { DISCUSSION_LIMITS, ParticipantError, type ClaimOutcome, type Proposal, type Critique } from './core/discussion.ts'
+import { DISCUSSION_LIMITS, ParticipantError, type ClaimOutcome, type Critique, type Kind, type Proposal } from './core/discussion.ts'
+import { loadParticipants } from './discuss-config.ts'
+import { discuss, type Journal } from './discuss.ts'
 
 // Turns a stored decision into the next task by fixed rules, without a model. Two forms:
 // a follow-up question Bridge can run now, and a brief for an agent, which the user still
@@ -65,32 +65,34 @@ export interface Readiness {
 export interface Launcher {
   // Checks clients, login and billing. Must not call a model.
   check(): Promise<readonly Readiness[]>
-  // Runs one real discussion, which spends quota. Settles when its process has ended.
-  run(question: string): Promise<void>
+  // Runs one real discussion, which spends quota, under the id the ledger reserved for it. It must begin
+  // through the journal before it asks anybody. Settles when every client it started has ended.
+  run(question: string, journal: Journal, kind?: Kind): Promise<void>
 }
 
-// Goes through the discuss command, so the page and the terminal share one set of checks.
-export function commandLauncher(root: string): Launcher {
-  const command = (args: readonly string[], timeout?: number) => new Promise<{ code: number | null, output: string }>((done, fail) => {
-    const child = spawn(process.execPath,
-      ['--experimental-strip-types', fileURLToPath(new URL('./discuss-cli.ts', import.meta.url)), ...args],
-      { cwd: root, stdio: ['ignore', 'pipe', 'ignore'], ...(timeout ? { timeout } : {}) })
-    let output = ''
-    child.stdout.setEncoding('utf8').on('data', (chunk: string) => { output += chunk })
-    child.on('error', fail)
-    child.on('close', code => done({ code, output }))
+// Runs discussions in this process with the clients of root/.bridge/discuss.json, the same ones the discuss
+// command uses. Records are exported to outputDir, root/.bridge/discussions by default. Stopping the signal
+// stops a discussion.
+export function nativeLauncher(root: string, { outputDir = join(root, '.bridge', 'discussions'), signal, config }: {
+  readonly outputDir?: string, readonly signal?: AbortSignal, readonly config?: string,
+} = {}): Launcher {
+  const file = config ?? join(root, '.bridge', 'discuss.json')
+  const raw = join(root, '.bridge', 'raw')
+  const load = () => loadParticipants(file, raw, root).catch(() => {
+    throw new ParticipantError('检查没有完成。请确认 ' + join('.bridge', 'discuss.json') + ' 配置正确')
   })
   return {
     async check() {
-      const { code, output } = await command(['--', '预检'], 120_000)
-      const found = [...output.matchAll(/^- (.+?)：(可用|不可用，(.*))$/gm)]
-        .map(match => ({ id: match[1]!, ready: match[2] === '可用', reason: match[3] ?? '' }))
-      if (code !== 0 || !found.length) throw new ParticipantError('检查没有完成。请确认 ' + join('.bridge', 'discuss.json') + ' 配置正确')
-      // The command prints whoever answers first.
+      const participants = await load()
+      const found = await Promise.all(participants.map(async item => {
+        const reason = await item.check(AbortSignal.timeout(120_000)).then(() => undefined, (error: Error) => error instanceof ParticipantError ? error.message : '检查没有完成')
+        return { id: item.id, ready: reason === undefined, reason: reason ?? '' }
+      }))
       return found.sort((a, b) => a.id < b.id ? -1 : 1)
     },
-    async run(question) {
-      await command(['--live', '--', question])
+    async run(question, journal, kind = 'question') {
+      const participants = await load()
+      await discuss({ question, kind, participants, journal, outputDir, ...(signal ? { signal } : {}) })
     },
   }
 }

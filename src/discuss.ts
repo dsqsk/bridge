@@ -40,6 +40,28 @@ export interface Discussion {
   readonly failures: Failure[]
 }
 
+// Where a discussion of the ledger records each step, as it happens. The process that runs the discussion
+// writes it; the files below are then only an export. Each method throws when the discussion may no longer
+// go on, for example because a user confirmed it as interrupted: then nothing more is asked.
+export interface Journal {
+  // Given by the ledger when the discussion was reserved.
+  readonly id: string
+  // The only way to start. False when it was begun before, has ended, or is not the question reserved.
+  begin(start: { readonly kind: Kind, readonly question: string, readonly startedAt: string, readonly seats: readonly Seat[] }): boolean
+  // Before each question sent, so that an interruption shows how many calls may have been made.
+  asking(seat: string, phase: Failure['phase']): void
+  answered(seat: string, phase: Failure['phase'], value: Proposal | Critique): void
+  failed(failure: Failure): void
+  ended(status: Exclude<Discussion['status'], 'running'>): void
+}
+
+export class NotBegun extends Error {
+  constructor(id: string) {
+    super('Discussion ' + id + ' was not reserved for this question, or has begun before')
+    this.name = 'NotBegun'
+  }
+}
+
 export interface DiscussOptions {
   readonly question: string
   readonly kind?: Kind
@@ -48,26 +70,41 @@ export interface DiscussOptions {
   readonly outputDir: string
   readonly signal?: AbortSignal
   readonly now?: () => Date
+  readonly journal?: Journal
 }
 
 export async function discuss(options: DiscussOptions): Promise<{ discussion: Discussion, directory: string }> {
-  const { participants } = options
+  const { participants, journal } = options
   const question = options.question.trim()
   const kind = options.kind ?? 'question'
-  const signal = options.signal ?? new AbortController().signal
   if (!question || question.length > DISCUSSION_LIMITS[kind === 'review' ? 'reviewChars' : 'questionChars']) throw new Error('Question empty or too long')
   if (participants.length < 2 || participants.length > DISCUSSION_LIMITS.participants) throw new Error('Need 2 to 5 participants')
   for (const key of ['id', 'family'] as const) {
     if (new Set(participants.map(item => item[key])).size !== participants.length) throw new Error('Participants must differ in ' + key)
   }
   if (!isAbsolute(options.outputDir)) throw new Error('Output directory must be absolute')
-  signal.throwIfAborted()
+  options.signal?.throwIfAborted()
 
   const startedAt = (options.now?.() ?? new Date()).toISOString()
-  const id = startedAt.slice(0, 19).replace(/[:T]/g, '-') + '-' + randomUUID().slice(0, 8)
+  const id = journal?.id ?? startedAt.slice(0, 19).replace(/[:T]/g, '-') + '-' + randomUUID().slice(0, 8)
+  const seats: Seat[] = participants.map((participant, i) => ({ name: label(i), participant: participant.id }))
+  // Taken before anything else, also before the free checks: whoever does not get it does nothing.
+  if (journal && !journal.begin({ kind, question, startedAt, seats })) throw new NotBegun(id)
+  // When the journal refuses a step, the discussion stops asking: the user said it ended.
+  const stop = new AbortController()
+  const signal = options.signal ? AbortSignal.any([options.signal, stop.signal]) : stop.signal
+  let lost: unknown
+  const note = (step: (journal: Journal) => void) => {
+    if (!journal || lost !== undefined) return
+    try {
+      step(journal)
+    } catch (error) {
+      lost = error
+      stop.abort(error)
+    }
+  }
   const directory = join(options.outputDir, id)
   await mkdir(directory, { recursive: true, mode: 0o700 })
-  const seats: Seat[] = participants.map((participant, i) => ({ name: label(i), participant: participant.id }))
   const discussion: Discussion = { id, kind, question, startedAt, status: 'running', seats, failures: [] }
   // Saves run one after another: answers arrive in parallel.
   let saving: Promise<void> = Promise.resolve()
@@ -83,18 +120,27 @@ export async function discuss(options: DiscussOptions): Promise<{ discussion: Di
       } catch (error) {
         if (signal.aborted) return
         const reason = error instanceof ParticipantError ? error.message : '执行器异常'
-        discussion.failures.push({ name: seats[index]!.name, phase, reason })
+        const failure = { name: seats[index]!.name, phase, reason }
+        discussion.failures.push(failure)
+        note(journal => journal.failed(failure))
       }
       await save()
     }))
     // Only a failed save can reject here.
     for (const result of results) if (result.status === 'rejected') throw result.reason
   }
-  const finish = async (status: Discussion['status']) => {
+  const finish = async (status: Exclude<Discussion['status'], 'running'>) => {
     discussion.status = status
+    note(journal => journal.ended(status))
     await save()
     await replace(join(directory, 'report.md'), report(discussion))
+    if (lost !== undefined) throw lost
     return { discussion, directory }
+  }
+  // Recorded before the question goes out. Refused, it does not go out.
+  const asking = (index: number, phase: Failure['phase']) => {
+    note(journal => journal.asking(seats[index]!.name, phase))
+    signal.throwIfAborted()
   }
 
   // Free checks first: with fewer than two usable participants no quota is spent at all.
@@ -108,9 +154,12 @@ export async function discuss(options: DiscussOptions): Promise<{ discussion: Di
 
   await round('propose', ready, async i => {
     signal.throwIfAborted()
+    asking(i, 'propose')
     // First answers that arrive after a cancel are kept: they were asked for before it, and
     // without a second round they make no consensus.
-    seats[i]!.proposal = parseProposal(await participants[i]!.ask(proposalPrompt(question, kind), PROPOSAL_SCHEMA, signal), kind)
+    const proposal = parseProposal(await participants[i]!.ask(proposalPrompt(question, kind), PROPOSAL_SCHEMA, signal), kind)
+    seats[i]!.proposal = proposal
+    note(journal => journal.answered(seats[i]!.name, 'propose', proposal))
   })
   if (signal.aborted) return finish('cancelled')
   // Others see each answer with identity clues hidden; the record keeps it as given.
@@ -125,10 +174,13 @@ export async function discuss(options: DiscussOptions): Promise<{ discussion: Di
     await participants[i]!.check(signal)
     // A cancel during the checks sends no second question.
     signal.throwIfAborted()
+    asking(i, 'critique')
     const answer = await participants[i]!.ask(critiquePrompt(question, own, others), CRITIQUE_SCHEMA, signal)
     // A critique that returns after a cancel is not counted, so no consensus rests on it.
     signal.throwIfAborted()
-    seats[i]!.critique = parseCritique(answer, others.flatMap(other => claimIds(other.name, other.proposal)))
+    const critique = parseCritique(answer, others.flatMap(other => claimIds(other.name, other.proposal)))
+    seats[i]!.critique = critique
+    note(journal => journal.answered(seats[i]!.name, 'critique', critique))
   })
   if (signal.aborted) return finish('cancelled')
   return finish(discussion.failures.length ? 'partial' : 'complete')

@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { Runtime } from '../src/runtime.ts'
-import { createUi } from '../src/ui.ts'
+import { createUi, Discussions } from '../src/ui.ts'
 import { answer, pending, pendingText } from '../src/ui-inbox.ts'
 import { goal, mock, page, probe, project } from './fixtures/project.ts'
 
@@ -129,8 +129,8 @@ test('the page lists and answers the questions only beside an engine, and only f
   const { runtime } = await engine(t)
   const dir = mkdtempSync(join(tmpdir(), 'bridge-b13-ui-'))
   t.after(() => rmSync(dir, { recursive: true, force: true }))
-  const serve = async (inbox?: Parameters<typeof createUi>[2]) => {
-    const server = createUi(dir, undefined, inbox)
+  const serve = async (inbox?: Parameters<typeof createUi>[1]) => {
+    const server = createUi(new Discussions({ dir }), inbox)
     server.listen(0, '127.0.0.1')
     await once(server, 'listening')
     t.after(() => { server.closeAllConnections(); server.close() })

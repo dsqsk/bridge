@@ -1,9 +1,10 @@
 // Participant text is untrusted: it only ever enters the page through textContent.
 
-const STATUS = { running: '进行中', complete: '已完成', partial: '有人缺席', failed: '未形成讨论', cancelled: '已取消' }
+const STATUS = {
+  reserved: '等待开始', running: '进行中', complete: '已完成', partial: '有人缺席', failed: '未形成讨论', cancelled: '已取消', abandoned: '中断后已核对',
+}
 const STANCE = { agree: '同意', disagree: '反对', unsure: '不确定' }
 const MARK = { agree: '✓', disagree: '✕', unsure: '?' }
-const STALE_MS = 15 * 60_000
 
 const main = document.getElementById('main')
 const list = document.getElementById('list')
@@ -84,17 +85,19 @@ function renderList({ discussions, unreadable }) {
 function renderView(view) {
   shown = view
   const { title, background } = split(view)
-  const stale = view.status === 'running' && Date.now() - Date.parse(view.updatedAt) > STALE_MS
   const review = view.kind === 'review'
   const count = status => view.outcomes.filter(item => item.status === status)
-  const settled = view.status !== 'running'
+  const live = view.status === 'running' || view.status === 'reserved'
+  const settled = !live
   const voices = view.seats.filter(seat => seat.proposal)
   main.replaceChildren(...[
     el('header', {},
       el('h1', {}, title),
       background && more('background', review ? '查看审阅材料' : '题目背景', el(review ? 'pre' : 'p', { class: 'text' }, background)),
-      el('p', { class: 'quiet' }, time(view.startedAt) + ' 开始，' + STATUS[view.status])),
-    stale && el('p', { class: 'warn' }, '这场讨论从 ' + time(view.updatedAt) + ' 起没有新进展，可能已经中断。Bridge 不会自动重试，避免重复消耗额度。'),
+      el('p', { class: 'quiet' }, time(view.startedAt) + ' 开始，' + STATUS[view.status] + '。版本 ' + view.revision
+        + (view.goal ? '，关于目标 ' + view.goal.goalId + '@' + view.goal.goalRevision : '') + '。')),
+    view.source === 'file' && el('p', { class: 'quiet' }, '这是 B13 之前的记录，按原样只读。重新记录决定后，它转入账本，之后才能执行下一步。'),
+    live && view.source === 'ledger' && interrupted(view),
     view.failures.length > 0 && el('ul', { class: 'warn' }, view.failures.map(item =>
       el('li', {}, '参与者 ' + item.name + ' 在' + (item.phase === 'propose' ? '独立回答' : '互相质疑') + '阶段停止：' + item.reason))),
     !settled && progress(view),
@@ -281,8 +284,42 @@ function decide(view, voices) {
 
 const RUN = {
   starting: '正在启动，先检查各个客户端。', running: '讨论正在进行。', complete: '讨论已完成，等你看结果。', partial: '讨论已结束，但有人缺席。',
-  failed: '没有形成讨论。', cancelled: '讨论被取消。', interrupted: '讨论可能已经中断，用掉了多少次调用无法确定。',
-  'not-started': '没有启动成功，没有产生讨论记录。',
+  failed: '没有形成讨论。', cancelled: '讨论被取消。', abandoned: '上一次执行中断了，已经核对过。',
+  unconfirmed: '上一次执行没有在这个页面里进行：可能还在别处进行，也可能已经中断。核对之前不会再执行。',
+}
+
+// What the user states about a discussion that may have been interrupted. Only a number of calls counts,
+// between the answers received and the questions sent; “unknown” lets nothing run again.
+function statement(view, counts) {
+  const calls = el('input', { type: 'number', min: String(counts.answered), max: String(counts.asked), step: '1', size: '6', 'aria-label': '实际调用了几次' })
+  const process = el('input', { type: 'text', size: '30', placeholder: '例如：活动监视器里已没有这个进程', 'aria-label': '怎样确认已经结束' })
+  const effects = el('input', { type: 'text', size: '30', placeholder: '例如：没有其他影响', 'aria-label': '有没有其他影响' })
+  const read = () => ({ calls: calls.value.trim() === '' ? undefined : Number(calls.value), process: process.value, effects: effects.value })
+  return {
+    read,
+    form: el('div', { class: 'statement' },
+      el('p', { class: 'warn' }, '已发出 ' + counts.asked + ' 次提问，收到 ' + counts.answered + ' 次回答。先在客户端或用量页面核对实际调用了几次，确认进程已经结束。查不清就不要继续，不要填 0。'),
+      el('label', {}, '实际调用了 ', calls, ' 次'), el('label', {}, '怎样确认已结束：', process), el('label', {}, '其他影响：', effects)),
+  }
+}
+
+// A discussion that is reserved or running, perhaps somewhere that has stopped.
+function interrupted(view) {
+  const { read, form } = statement(view, { asked: view.asked ?? 0, answered: view.answered ?? 0 })
+  const send = async event => {
+    event.target.disabled = true
+    try {
+      await api('/api/discussions/' + view.id + '/reconcile', { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify(read()) })
+      say('已记录核对结果')
+      seenView = ''
+      await refresh()
+    } catch (error) {
+      say('没有记录：' + error.message)
+      event.target.disabled = false
+    }
+  }
+  return more('reconcile-' + view.id, '这场讨论已经中断了？', form,
+    el('div', { class: 'actions' }, el('button', { type: 'button', class: 'second', onclick: send }, '记录核对结果')))
 }
 
 // What follows from the saved decision, split by what Bridge can really do today.
@@ -311,10 +348,10 @@ function nextStep(view) {
 
 function launch(view) {
   const { run, runnable } = view.next
-  const state = run && el('p', { class: 'run' }, RUN[run.status], ' ', run.discussion && el('a', { href: '#' + run.discussion }, '打开这场讨论'))
+  const state = run && el('p', { class: 'run' }, '第 ' + run.attempt + ' 次：' + RUN[run.status], ' ', el('a', { href: '#' + run.discussion }, '打开这场讨论'))
   if (run && ['starting', 'running', 'complete', 'partial'].includes(run.status)) return state
-  if (!runnable) return el('p', { class: 'quiet' }, '这个目录的记录不能从网页执行。')
-  const key = view.id + view.decision.decidedAt
+  if (!runnable) return el('p', { class: 'quiet' }, view.source === 'file' ? '这是 B13 之前的记录，先在上面重新记录决定，才能从这里执行。' : '这个目录的记录不能从网页执行。')
+  const key = view.id + view.revision
   const known = checks.get(key)
   const call = (action, body, done) => async event => {
     if (action === 'run' && drafts.has(view.id)) return say('你改了选择还没保存，请先更新决定')
@@ -337,19 +374,14 @@ function launch(view) {
     if (shown?.id === view.id) renderView(shown)
   }) }, known ? '重新检查' : '检查能否执行')
   const ready = known?.filter(item => item.ready).length ?? 0
-  // An interrupted run may have spent quota: running again needs the user to say how much.
-  const interrupted = run?.status === 'interrupted'
-  const calls = interrupted && el('input', { type: 'text', inputmode: 'numeric', size: '6', placeholder: '次数', 'aria-label': '上次调用了几次' })
-  const body = () => {
-    const given = calls?.value.trim()
-    return {
-      decidedAt: view.decision.decidedAt, after: run?.confirmedAt ?? null,
-      ...(interrupted ? { reconciled: { discussion: run.discussion, calls: given === '不知道' ? 'unknown' : given === '' ? undefined : Number(given) } } : {}),
-    }
-  }
+  // An attempt that may still run elsewhere, or was interrupted, may have spent quota: running again needs
+  // the user to say how much. The confirmation carries the version shown, so it is bound to this decision
+  // and to this state of the attempts.
+  const open = run?.status === 'unconfirmed'
+  const stated = open && statement(view, run)
+  const body = () => ({ revision: view.revision, ...(stated ? { reconciled: { discussion: run.discussion, ...stated.read() } } : {}) })
   return el('div', {}, state,
-    interrupted && el('p', { class: 'warn' }, '重新执行前，先在终端或客户端的用量页面核对上一次实际调用了几次客户端。查不清就填“不知道”，不要填 0。'),
-    interrupted && el('label', {}, '上一次调用了 ', calls, ' 次'),
+    stated && stated.form,
     known && el('ul', { class: 'checks' }, known.map(item => el('li', {}, item.id + (item.ready ? '：可用' : '：不可用，' + item.reason)))),
     known && ready < 2 && el('p', {}, '至少要有 2 家可用才能讨论，现在不能执行。'),
     el('div', { class: 'actions' },
