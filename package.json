@@ -5,7 +5,8 @@
   "type": "module",
   "engines": { "node": ">=22.17.0" },
   "scripts": {
-    "demo": "node --experimental-strip-types examples/review.ts && node --experimental-strip-types examples/runtime.ts && node --experimental-strip-types examples/resume.ts && node --experimental-strip-types examples/probe.ts && node --experimental-strip-types examples/discuss.ts && node --experimental-strip-types examples/desk.ts",
+    "demo": "node --experimental-strip-types examples/review.ts && node --experimental-strip-types examples/runtime.ts && node --experimental-strip-types examples/resume.ts && node --experimental-strip-types examples/probe.ts && node --experimental-strip-types examples/discuss.ts && node --experimental-strip-types examples/desk.ts && node --experimental-strip-types examples/handoff.ts",
+    "handoff": "node --experimental-strip-types src/handoff-cli.ts",
     "discuss": "node --experimental-strip-types src/discuss-cli.ts",
     "experiment": "node --experimental-strip-types src/experiment-cli.ts",
     "test": "node --experimental-strip-types --test test/*.test.ts",

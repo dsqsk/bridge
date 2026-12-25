@@ -11,9 +11,10 @@ Bridge 协调同一项目中的多个 Agent。目标是让你只交代一次需�
 | [项目账本](src/ledger.ts)与[数据库升级](src/store.ts) | [B11 代码复查通过](docs/reviews/B11.md#修复复查)，350 项离线测试通过。答复、失效传播和登记下一步在同一事务里完成。B12 已把账本接入运行时，配置项目后可用，否则只处理原有审阅任务。**升级前必须先停掉旧程序**，步骤见[格式 2](docs/execution.md#升级到数据库格式-2)和[格式 3 升级说明](docs/execution.md#升级到数据库格式-3) |
 | [可信检查](src/probe.ts)与[交付判定](src/readiness.ts) | [B14 已实现，代码审阅意见已处理](docs/reviews/B14.md#审阅后的交接)。Bridge 自己的程序读冻结样例，按登记的规格判断通过、不通过或得不出结论，不运行项目代码。交付判定只读地列出还差什么，不代替用户验收。只有离线证据，用法见[执行协议](docs/execution.md#可信检查与交付判定) |
 | [多方讨论](src/discuss.ts)、[盲评](src/experiment.ts)和[本机网页](src/ui.ts) | 2026-12-22 曾以三个真实客户端完成一次讨论。B13 将讨论的进度、决定、确认和下一步写入[讨论账本](src/discussion-ledger.ts)（数据库格式 3），网页与终端读同一版本。[B13 独立离线复审通过](docs/reviews/B13.md#第八轮--codex-独立复审通过)，新入口尚未用真实客户端联调 |
+| [跨客户端交接](src/handoff.ts)和[终端入口](src/handoff-cli.ts) | [B15 独立离线复审通过](docs/reviews/B15.md#第十轮--codex-独立复审通过)。模拟作者拉取任务、提问、提交候选，可信检查后由独立席位盲审。作者失联时，核对完成前不再派发写入任务。真实试点尚未启动 |
 | [只读审阅](src/reviewers.ts)与[作者设计](docs/claude-author.md) | B06 有联调记录和返工项。真实自动作者、目标级验收与人工答复恢复尚未跑通，不默认使用付费 API |
 
-**下一步**　[R02 离线验收通过](docs/reviews/R02.md)，[B14](docs/reviews/B14.md#审阅后的交接) 已实现并合入，[B09 独立复审通过](docs/reviews/B09.md#第四轮--codex-独立复审通过)，[B13 独立离线复审通过](docs/reviews/B13.md#第八轮--codex-独立复审通过)，602 项离线测试通过。下一项是 B15 跨客户端交接。先完成[试点前联合验证](docs/plan.md#试点前联合验证)，路径选择 E01 与协作模式选择 C01 的正式实现排在 R03 之后。详见[开发顺序](docs/plan.md#开发顺序)。
+**下一步**　[R02 离线验收通过](docs/reviews/R02.md)，[B14](docs/reviews/B14.md#审阅后的交接) 已实现并合入，[B09 独立复审通过](docs/reviews/B09.md#第四轮--codex-独立复审通过)，[B13 独立离线复审通过](docs/reviews/B13.md#第八轮--codex-独立复审通过)，B15 已完成[试点前联合验证](docs/plan.md#试点前联合验证)，共 642 项离线测试通过。下一步是 B05 当前能力核验和 B06 独立复验。R03 还须 KUN 明确授权项目与接收方。路径选择 E01 与协作模式选择 C01 的正式实现排在 R03 之后。详见[开发顺序](docs/plan.md#开发顺序)。
 
 ## 先看一次交接
 
@@ -28,7 +29,7 @@ npm test
 
 ## 让几个 Agent 讨论一个问题
 
-`npm run demo` 的最后一段是模拟讨论。要用真实客户端，复制 [配置样例](examples/discuss.config.json) 到 `.bridge/discuss.json`，填入本机路径和费用确认，然后：
+`npm run demo` 包含模拟讨论，最后一段是[模拟跨客户端交接](examples/handoff.ts)。要用真实客户端，复制 [配置样例](examples/discuss.config.json) 到 `.bridge/discuss.json`，填入本机路径和费用确认，再按下面的命令操作。
 
 ```sh
 npm run discuss -- "要不要加缓存？"          # 只预检，不调用模型
