@@ -575,7 +575,7 @@ const oldTask = (id: string, author = 'author') => open({ id, goal: '旧任务',
 const insertRun = ({ sql }: Database, intentId: string, access: string) => sql.prepare(`INSERT INTO runs
   (intent_id, goal_id, executor, principal, access, status, owner, authority_version, claimed_at)
   VALUES (?, ?, 'author', 'model:a', ?, 'claimed', 'engine', 1, 1)`).run(intentId, GOAL, access)
-const by = { principal: 'user:kun', basis: { process: '已确认结束', ownership: '没有改动', effects: '没有外部操作' } }
+const by = { principal: 'user:kun', basis: { process: '已确认结束', ownership: '没有改动', effects: '没有外部操作', calls: 1 } }
 
 test('L30 W3 tickets and goals share one rule for the workspace, in every order', t => {
   // Takes the workspace the given way. Returns whether that was possible.

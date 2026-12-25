@@ -12,7 +12,7 @@ import {
   Ledger, type AppliedState, type Brief, type CheckRecord, type Claim, type Command, type CommandResult, type Outcome, type Ready,
   type Run, type RunReason, type RunReport, type RunResult, type Stop, type View, type WaitReason,
 } from './ledger.ts'
-import { completeBasis, EngineLock, type Basis, type TakeOver } from './lock.ts'
+import { completeRunBasis, EngineLock, type RunBasis, type TakeOver } from './lock.ts'
 import type { Policy } from './policy.ts'
 import {
   openDatabase, Store, type Assignment, type Database, type OccupantDetails, type ReconcileResult, type ResumeResult, type Stored,
@@ -295,10 +295,10 @@ export class Runtime {
   }
 
   // A user confirms that a process nobody watches has ended. This frees the workspace and nothing else.
-  reconcile(userId: string, commandId: string, target: Target, basis: Basis): Reconciled {
+  reconcile(userId: string, commandId: string, target: Target, basis: RunBasis): Reconciled {
     this.#open()
     if (!this.#knows(userId)) return { outcome: 'unknown_user' }
-    if (!completeBasis(basis)) return { outcome: 'basis_required' }
+    if (!completeRunBasis(basis)) return { outcome: 'basis_required' }
     // Cancelled, but its executor has not returned to this engine.
     if (this.#running.has('runId' in target ? 'run:' + target.runId : target.assignmentId)) return { outcome: 'still_running' }
     const result = 'runId' in target ? this.#reconcileRun(userId, target.runId, basis) : { outcome: this.#commit(() =>
@@ -307,10 +307,11 @@ export class Runtime {
     return result
   }
 
-  #reconcileRun(userId: string, runId: number, { process, ownership, effects }: Basis): Reconciled {
+  #reconcileRun(userId: string, runId: number, { process, ownership, effects, calls }: RunBasis): Reconciled {
     const ledger = this.#project()
     if (!ledger.goals().some(goalId => ledger.runs(goalId).some(run => run.id === runId))) return { outcome: 'unknown_run' }
-    const result = ledger.reconcile(userId, runId, `进程：${process}\n改动归属：${ownership}\n外部操作：${effects}`)
+    const result = ledger.reconcile(userId, runId,
+      `进程：${process}\n改动归属：${ownership}\n外部操作：${effects}\n调用次数：${calls === 'unknown' ? '无法确定' : calls}`)
     if (result.r === 'rejected') return { outcome: result.reason }
     this.#signal(result.outcome)
     return { outcome: result.r }

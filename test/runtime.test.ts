@@ -59,7 +59,7 @@ const write = (workspace: string, body: string) => () => {
   return { kind: 'submitted', artifact: { kind: 'code', snapshot: 'author-says-v1', evidence: ['src/export.ts'] } }
 }
 // The user confirms that a run nobody watches has ended.
-const basis = { process: '已确认结束', ownership: '没有留下改动', effects: '没有外部操作' }
+const basis = { process: '已确认结束', ownership: '没有留下改动', effects: '没有外部操作', calls: 1 }
 const confirm = (runtime: Runtime, assignmentId: string) =>
   assert.equal(runtime.reconcile('kun', 'confirm-' + assignmentId, { assignmentId }, basis).outcome, 'accepted')
 const verdict = (v: 'pass' | 'revise' | 'dispute', note = 'src/export.ts#L1') => (work: Work) => {

@@ -11,7 +11,7 @@ import { createPolicy } from '../src/policy.ts'
 import { Runtime, type ProjectOptions, type RuntimeOptions } from '../src/runtime.ts'
 import { Store } from '../src/store.ts'
 import {
-  answer, basis, criterion, goal, mock, page, probe, project, recordOf, type Mock, type Probe, type Turn,
+  answer, badCalls, basis, confirmed, criterion, goal, mock, page, probe, project, recordOf, type Mock, type Probe, type Turn,
 } from './fixtures/project.ts'
 
 // Goals run by the engine. Case numbers are those of section 9 in docs/reviews/B12-claude-r3.md.
@@ -252,7 +252,7 @@ test('N10 when the user changes a decision, work on the old one is stopped and n
   send(runtime, 'a1', answer('format', 'csv'))
   runtime.wake()
   await until(() => signals.length === 1)
-  assert.deepEqual(runtime.reconcile('kun', 'k', { runId: 1 }, basis), { outcome: 'still_running' })
+  assert.deepEqual(runtime.reconcile('kun', 'k', { runId: 1 }, confirmed), { outcome: 'still_running' })
   assert.deepEqual(team.author.works[0]!.decisions?.map(item => item.choice), ['CSV'])
   send(runtime, 'o', { kind: 'reopen', goalId: 'g', goalRevision: 1, target: { questionId: 'format', version: 1 } })
   assert.equal(signals[0]!.aborted, true, 'told at once')
@@ -621,11 +621,11 @@ test('W5 a run that cannot confirm its end is neither failed nor repeated, and h
     const target = kind === 'goal' ? { runId: 1 } : { assignmentId: 't/1' }
     assert.deepEqual([open?.id, open?.executor, open?.of], kind === 'goal' ? ['run:1', 'author', 'g'] : ['t/1', 'author', 't'])
     for (const key of ['process', 'ownership', 'effects'] as const) {
-      assert.deepEqual(runtime.reconcile('kun', 'k', target, { ...basis, [key]: ' ' }), { outcome: 'basis_required' })
+      assert.deepEqual(runtime.reconcile('kun', 'k', target, { ...confirmed, [key]: ' ' }), { outcome: 'basis_required' })
     }
-    assert.deepEqual(runtime.reconcile('eve', 'k', target, basis), { outcome: 'unknown_user' })
-    assert.equal(runtime.reconcile('kun', 'k', target, basis).outcome, 'accepted')
-    assert.equal(runtime.reconcile('kun', 'k', target, basis).outcome, 'duplicate')
+    assert.deepEqual(runtime.reconcile('eve', 'k', target, confirmed), { outcome: 'unknown_user' })
+    assert.equal(runtime.reconcile('kun', 'k', target, confirmed).outcome, 'accepted')
+    assert.equal(runtime.reconcile('kun', 'k', target, confirmed).outcome, 'duplicate')
     if (kind === 'goal') assert.deepEqual(await askIds(runtime), ['ask:1.0'], 'asked only now')
     else assert.equal(runtime.read('t')!.ticket.state, 'needs_human', 'confirming the end permits nothing')
     const step = await runtime.step()
@@ -643,7 +643,7 @@ test('W5 a cancelled run that is still going cannot be declared over while the e
   const running = runtime.step()
   await until(() => team.author.works.length === 1)
   runtime.cancel('t', '不用了')
-  assert.deepEqual(runtime.reconcile('kun', 'k', { assignmentId: 't/1' }, basis), { outcome: 'still_running' })
+  assert.deepEqual(runtime.reconcile('kun', 'k', { assignmentId: 't/1' }, confirmed), { outcome: 'still_running' })
   assert.deepEqual(await waits(runtime), ['unresolved_run'])
   assert.equal(ticket.state, 'authoring')
   finish(submitted)
@@ -661,9 +661,91 @@ test('closing while a goal works leaves the run for the next start, which waits 
   runtime = await start(t, where, team, { auto: true })
   await runtime.idle()
   assert.deepEqual([calls(team), await askIds(runtime)], [[1, 0, 0], []])
-  assert.equal(runtime.reconcile('kun', 'k', { runId: 1 }, basis).outcome, 'accepted')
+  assert.equal(runtime.reconcile('kun', 'k', { runId: 1 }, confirmed).outcome, 'accepted')
   assert.deepEqual(await askIds(runtime), ['ask:1.0'])
-  assert.deepEqual(runtime.reconcile('kun', 'k2', { runId: 7 }, basis), { outcome: 'unknown_run' })
+  assert.deepEqual(runtime.reconcile('kun', 'k2', { runId: 7 }, confirmed), { outcome: 'unknown_run' })
+})
+
+// The calls of a run nobody watched are the user's to state. Case names follow the joint checks in docs/plan.md.
+const LOST = ['goal', 'ticket'] as const
+const targetOf = (kind: typeof LOST[number]) => kind === 'goal' ? { runId: 1 } : { assignmentId: 't/1' }
+async function lose(t: test.TestContext, kind: typeof LOST[number], limits = goal().limits) {
+  const where = dirs(t)
+  const team = crew([() => { throw new Unconfirmed() }, write(where, 'header\n')])
+  const runtime = await start(t, where, team)
+  if (kind === 'goal') await create(runtime, { limits })
+  else await runtime.submit(task())
+  await runtime.step()
+  return { where, team, runtime }
+}
+const records = (where: Where) => ['tickets', 'assignments', 'rulings', 'conflicts', 'goals', 'runs', 'intents', 'decisions', 'events', 'quarantine']
+  .map(name => table(where, 'SELECT * FROM ' + name))
+// What was kept about the confirmation.
+const kept = (where: Where, kind: typeof LOST[number]) => kind === 'goal'
+  ? table(where, `SELECT body FROM decisions WHERE kind = 'reconcile'`).map(([body]) => (JSON.parse(String(body)) as { basis: string }).basis.split('\n').at(-1))
+  : table(where, `SELECT body FROM rulings WHERE kind = 'reconcile'`).map(([body]) => (JSON.parse(String(body)) as { basis: { calls: unknown } }).basis.calls)
+
+test('a confirmation without a usable number of calls is refused and changes nothing', async t => {
+  for (const kind of LOST) {
+    const { where, runtime } = await lose(t, kind)
+    const before = records(where)
+    for (const calls of [...badCalls, 'absent']) {
+      const given = calls === 'absent' ? basis : { ...basis, calls }
+      assert.deepEqual(runtime.reconcile('kun', 'k', targetOf(kind), given as typeof confirmed), { outcome: 'basis_required' }, `${kind} ${String(calls)}`)
+    }
+    assert.deepEqual(records(where), before)
+    assert.equal((await runtime.brief()).unconfirmed.length, 1, 'the workspace is still held')
+  }
+})
+
+test('the stated calls are kept as stated, once, also after a restart', async t => {
+  const cases = [[3, '调用次数：3'], [0, '调用次数：0'], ['unknown', '调用次数：无法确定']] as const
+  for (const kind of LOST) {
+    for (const [calls, text] of cases) {
+      const { where, team, runtime } = await lose(t, kind)
+      const given = { ...basis, calls }
+      assert.equal(runtime.reconcile('kun', 'k', targetOf(kind), given).outcome, 'accepted')
+      const expected = [kind === 'goal' ? text : calls]
+      assert.deepEqual(kept(where, kind), expected)
+      await runtime.close()
+
+      const again = await start(t, where, team)
+      assert.equal(again.reconcile('kun', 'k', targetOf(kind), given).outcome, 'duplicate')
+      const other = calls === 'unknown' ? 0 : 'unknown'
+      assert.equal(again.reconcile('kun', 'k', targetOf(kind), { ...basis, calls: other }).outcome,
+        kind === 'goal' ? 'conflicting_duplicate' : 'conflict', 'unknown is not zero')
+      assert.deepEqual(kept(where, kind), expected)
+      assert.equal(calls === 3 && kind === 'goal' ? table(where, 'SELECT reason FROM runs')[0]?.[0] : undefined,
+        calls === 3 && kind === 'goal' ? `进程：${basis.process}\n改动归属：${basis.ownership}\n外部操作：${basis.effects}\n调用次数：3` : undefined)
+    }
+  }
+})
+
+test('whatever calls are stated, a lost run has used exactly one of the runs of its goal', async t => {
+  for (const calls of [0, 1, 7, 'unknown'] as const) {
+    for (const runs of [1, 2]) {
+      const { team, runtime } = await lose(t, 'goal', { ...goal().limits, runs })
+      assert.equal(runtime.reconcile('kun', 'k', { runId: 1 }, { ...basis, calls }).outcome, 'accepted')
+      assert.equal(runtime.reconcile('kun', 'k', { runId: 1 }, { ...basis, calls }).outcome, 'duplicate')
+      assert.equal((await runtime.step()).status, 'idle', 'a confirmation permits no new run')
+      send(runtime, 'a', answer('ask:1.0', 'retry'))
+      await runtime.drain()
+      assert.deepEqual([team.author.works.length, await waits(runtime)], [runs, ['limit_reached']], `${calls} of ${runs}`)
+    }
+  }
+})
+
+test('whatever calls are stated, a ticket goes on only by a ruling and keeps its revisions', async t => {
+  for (const calls of [0, 7, 'unknown'] as const) {
+    const { team, runtime } = await lose(t, 'ticket')
+    assert.equal(runtime.reconcile('kun', 'k', { assignmentId: 't/1' }, { ...basis, calls }).outcome, 'accepted')
+    assert.equal((await runtime.step()).status, 'idle')
+    const { version, ticket } = runtime.read('t')!
+    assert.deepEqual([ticket.state, ticket.revisions, ticket.task.maxRevisions], ['needs_human', 0, 2])
+    assert.equal(runtime.resume('kun', 'r', { taskId: 't', version, ruling: { act: 'retry' } }).outcome, 'accepted')
+    await runtime.step()
+    assert.deepEqual([team.author.works.length, runtime.read('t')!.ticket.revisions], [2, 0])
+  }
 })
 
 // ---------- Engines that are killed ----------
@@ -697,7 +779,7 @@ test('N19 killed between the commit and the signal: the run still counts as runn
   await stop()
   rmSync(join(where.workspace, 'out.txt'))
   send(runtime, 'x', { kind: 'cancel', goalId: 'h', reason: '基线里有旧进程的内容' })
-  assert.equal(runtime.reconcile('kun', 'k', { runId: 1 }, basis).outcome, 'accepted')
+  assert.equal(runtime.reconcile('kun', 'k', { runId: 1 }, confirmed).outcome, 'accepted')
   await create(runtime, { goalId: 'i' }, 'create-i')
   await runtime.idle()
   assert.equal(team.author.works.length, 1)
@@ -768,7 +850,7 @@ test('W6 while a writer may be left, no other state directory gets the workspace
 
   await stop()
   runtime = await start(t, where, crew())
-  assert.equal(runtime.reconcile('kun', 'k', { assignmentId: 't/1' }, basis).outcome, 'accepted')
+  assert.equal(runtime.reconcile('kun', 'k', { assignmentId: 't/1' }, confirmed).outcome, 'accepted')
   await runtime.close()
   await (await start(t, other, crew())).close()
   await (await start(t, where, crew())).close()
