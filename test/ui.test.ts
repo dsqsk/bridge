@@ -1,13 +1,14 @@
 import test, { type TestContext } from 'node:test'
 import assert from 'node:assert/strict'
+import { execFile } from 'node:child_process'
 import { once } from 'node:events'
 import { mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import { request } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { PROPOSAL_SCHEMA, type Kind, type Participant } from '../src/core/discussion.ts'
-import { discuss } from '../src/discuss.ts'
+import { discuss, type Journal } from '../src/discuss.ts'
 import { DiscussionLedger } from '../src/discussion-ledger.ts'
 import { blindSheet, compare, readMarks } from '../src/experiment.ts'
 import type { Launcher } from '../src/next.ts'
@@ -307,6 +308,76 @@ test('B13-09 two scores sent at once, to one page or to two of the same folder: 
   }
 })
 
+const EXPERIMENT = join(import.meta.dirname, '..', 'src', 'experiment-cli.ts')
+const experiment = (...args: string[]) => new Promise<{ code: number, stdout: string, stderr: string }>(done => {
+  execFile(process.execPath, ['--experimental-strip-types', '--no-warnings', EXPERIMENT, ...args], { env: { PATH: dirname(process.execPath) + ':/usr/bin:/bin' } },
+    (error, stdout, stderr) => done({ code: error ? Number(error.code) : 0, stdout, stderr }))
+})
+
+test('B13-10 the experiment command reads the score the page revealed, also when sheet.md is lost or filled again', async t => {
+  for (const legacy of [true, false]) {
+    const { base, dir, id, directory, get, put } = await setup(t, { kind: 'review', legacy })
+    const record = join(directory, 'discussion.json')
+    const before = await readFile(record, 'utf8')
+    const findings = (await get('/api/discussions/' + id)).body.findings
+    const all = (mark: string) => Object.fromEntries(findings.map((item: any) => [item.key, mark]))
+    assert.equal((await put(id, JSON.stringify({ marks: all('x'), judgeMinutes: 3, fixMinutes: 4 }), undefined, 'score')).status, 200)
+    const revealed = (await get('/api/discussions/' + id)).body.comparison
+    const read = await experiment('score', directory)
+    assert.equal(read.code, 0, read.stderr)
+    assert.deepEqual(JSON.parse(read.stdout), revealed)
+    // scored.md was made but sheet.md was not, and the page is opened again by a new host.
+    await rm(join(directory, 'sheet.md'))
+    const db = openDatabase(join(base, 'bridge.db'))
+    const restarted = await serve(new Discussions({ dir, ledger: new DiscussionLedger(db) }))
+    t.after(() => { restarted.close(); db.close() })
+    assert.deepEqual((await client(restarted.origin).get('/api/discussions/' + id)).body.comparison, revealed)
+    const lost = await experiment('score', directory)
+    assert.equal(lost.code, 0, lost.stderr)
+    assert.deepEqual(JSON.parse(lost.stdout), revealed)
+    // No new blind sheet for a review that is revealed.
+    const sheet = await experiment('sheet', directory)
+    assert.equal(sheet.code, 1)
+    assert.match(sheet.stderr, /已在网页打分并揭晓/)
+    await assert.rejects(stat(join(directory, 'sheet.md')))
+    // A sheet filled again by hand, complete and different, does not change the result.
+    const other = blindSheet(JSON.parse(before)).replace(/判定：$/gm, '判定：-')
+    await writeFile(join(directory, 'sheet.md'), other)
+    const conflict = await experiment('score', directory)
+    assert.equal(conflict.code, 0, conflict.stderr)
+    assert.deepEqual(JSON.parse(conflict.stdout), revealed)
+    assert.notDeepEqual(compare(JSON.parse(before), readMarks(other)), revealed)
+    assert.equal(await readFile(join(directory, 'sheet.md'), 'utf8'), other, 'the hand-filled sheet is left as it is')
+    assert.equal(await readFile(record, 'utf8'), before, 'the record is not rewritten')
+  }
+})
+
+test('B13-10 a review never scored on the page uses sheet.md as before, and identity clues still get no sheet', async t => {
+  const { directory } = await setup(t, { kind: 'review', legacy: true })
+  const record = join(directory, 'discussion.json')
+  const saved = JSON.parse(await readFile(record, 'utf8'))
+  assert.notEqual((await experiment('score', directory)).code, 0, 'no sheet yet')
+  const made = await experiment('sheet', directory)
+  assert.equal(made.code, 0, made.stderr)
+  assert.equal((await experiment('sheet', directory)).code !== 0, true, 'never overwrites the sheet')
+  const filled = (await readFile(join(directory, 'sheet.md'), 'utf8')).replace(/判定：$/gm, '判定：x')
+  await writeFile(join(directory, 'sheet.md'), filled)
+  const read = await experiment('score', directory)
+  assert.equal(read.code, 0, read.stderr)
+  assert.deepEqual(JSON.parse(read.stdout), JSON.parse(JSON.stringify(compare(saved, readMarks(filled)))))
+  await assert.rejects(stat(join(directory, 'scored.md')))
+  // Identity clues: still no sheet.
+  const { directory: exposedDirectory } = await setup(t, { kind: 'review', legacy: true })
+  const exposedRecord = join(exposedDirectory, 'discussion.json')
+  const named = JSON.parse(await readFile(exposedRecord, 'utf8'))
+  named.seats[0].proposal.claims[0].basis = '我是 甲，看过调用方'
+  await writeFile(exposedRecord, JSON.stringify(named))
+  const refused = await experiment('sheet', exposedDirectory)
+  assert.equal(refused.code, 1)
+  assert.match(refused.stderr, /身份线索/)
+  await assert.rejects(stat(join(exposedDirectory, 'sheet.md')))
+})
+
 test('a record from before reviews existed is read as a question', async t => {
   const { id, directory, get } = await setup(t, { legacy: true })
   const file = join(directory, 'discussion.json')
@@ -564,10 +635,28 @@ test('B13-02 after a restart, a follow-up interrupted after its first answer run
   const calls = { n: 0 }
   let gone = () => {}
   t.after(() => gone())
+  // Explicit signals instead of a fixed wait: the first answer is in the ledger, and the second question
+  // was recorded and sent. After both, the dying process writes nothing more: its second ask never returns.
+  let answered = () => {}
+  let hung = () => {}
+  const signals = Promise.all([new Promise<void>(done => { answered = done }), new Promise<void>(done => { hung = done })])
+  let dead: Promise<unknown> = Promise.resolve()
+  let fault: unknown
   const dying: Launcher = {
     async check() { return [] },
     run(question, journal) {
-      void discuss({ question, outputDir: folder, participants: [mock('甲', 'agree', '甲', calls), { ...mock('乙', 'agree'), ask: () => new Promise(() => {}) }], journal })
+      const watched: Journal = {
+        id: journal.id,
+        begin: start => journal.begin(start),
+        asking: (seat, phase) => journal.asking(seat, phase),
+        answered: (seat, phase, value) => { journal.answered(seat, phase, value); answered() },
+        failed: failure => journal.failed(failure),
+        ended: status => journal.ended(status),
+      }
+      const silent: Participant = { ...mock('乙', 'agree'), ask: () => { hung(); return new Promise(() => {}) } }
+      // Kept, so that a failure of the dying process fails the test instead of going unseen.
+      dead = discuss({ question, outputDir: folder, participants: [mock('甲', 'agree', '甲', calls), silent], journal: watched })
+      dead.catch(error => { fault = error })
       return new Promise<void>(done => { gone = done })
     },
   }
@@ -575,7 +664,8 @@ test('B13-02 after a restart, a follow-up interrupted after its first answer run
   folder = dir
   await decide(id, 'A')
   assert.equal((await confirm(id)).status, 200)
-  await new Promise(done => setTimeout(done, 50))
+  // Fails rather than hangs, should the dying process stop or fail before its first answer.
+  await Promise.race([signals, dead.then(() => { throw new Error('the dying process ended') })])
   const attempt = ledger.read(id)!.attempts[0]!
   assert.deepEqual([attempt.status, attempt.asked, attempt.answered], ['running', 2, 1])
   // A new process on the same database knows nothing of it but what the ledger holds.
@@ -600,6 +690,7 @@ test('B13-02 after a restart, a follow-up interrupted after its first answer run
   const after = (await page.get('/api/discussions/' + id)).body.next.run
   assert.deepEqual([after.attempt, after.status], [2, 'complete'])
   assert.deepEqual(ledger.read(id)!.attempts.map(item => [item.status, item.calls]), [['abandoned', 2], ['complete', undefined]])
+  assert.equal(fault, undefined, 'the dying process did not fail')
   gone()
 })
 
