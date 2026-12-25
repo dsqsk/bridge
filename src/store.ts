@@ -443,9 +443,76 @@ CREATE TRIGGER rulings_no_update BEFORE UPDATE ON rulings BEGIN SELECT RAISE(ABO
 CREATE TRIGGER rulings_no_delete BEFORE DELETE ON rulings BEGIN SELECT RAISE(ABORT, 'append only'); END;
 `
 
-const FORMAT = 2
+// Format 3: discussions in the same file as the goals, written only by discussion-ledger.ts. A discussion is
+// reserved before anything may ask a participant, and only reserved -> running lets one start, so the same
+// attempt can never be asked twice. Every step is an event with the version it made; the row keeps the
+// current status and version for the checks. Nothing here refers to goals except as a fixed binding.
+const FORMAT3 = `
+CREATE TABLE discussions (
+  id TEXT PRIMARY KEY,
+  kind TEXT NOT NULL CHECK (kind IN ('question','review')),
+  question TEXT NOT NULL,
+  origin TEXT NOT NULL CHECK (origin IN ('ledger','file')),
+  principal TEXT NOT NULL,
+  parent_id TEXT REFERENCES discussions(id),
+  attempt INTEGER CHECK (attempt > 0),
+  decision_seq INTEGER,
+  goal_id TEXT REFERENCES goals(id),
+  goal_revision INTEGER,
+  status TEXT NOT NULL CHECK (status IN ('reserved','running','complete','partial','failed','cancelled','abandoned')),
+  version INTEGER NOT NULL CHECK (version > 0),
+  created_at INTEGER NOT NULL,
+  CHECK ((parent_id IS NULL) = (attempt IS NULL) AND (parent_id IS NULL) = (decision_seq IS NULL)),
+  CHECK ((goal_id IS NULL) = (goal_revision IS NULL)),
+  UNIQUE (parent_id, attempt)
+) STRICT;
+CREATE TABLE discussion_events (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  discussion_id TEXT NOT NULL REFERENCES discussions(id),
+  event_id TEXT NOT NULL,
+  digest TEXT NOT NULL,
+  kind TEXT NOT NULL CHECK (kind IN ('reserved','imported','began','asking','answered','failed','ended',
+    'decided','confirmed','followed','reconciled','released')),
+  principal TEXT NOT NULL,
+  version INTEGER NOT NULL,
+  body TEXT NOT NULL,
+  at INTEGER NOT NULL,
+  UNIQUE (discussion_id, event_id),
+  UNIQUE (discussion_id, version)
+) STRICT;
+-- A request to start a discussion is recorded once, whichever discussion it made.
+CREATE UNIQUE INDEX discussion_requests ON discussion_events(event_id) WHERE kind IN ('reserved','imported');
+CREATE TABLE discussion_quarantine (
+  id INTEGER PRIMARY KEY,
+  discussion_id TEXT NOT NULL, event_id TEXT NOT NULL,
+  digest TEXT NOT NULL, body TEXT NOT NULL, reason TEXT NOT NULL, at INTEGER NOT NULL,
+  UNIQUE (discussion_id, event_id, digest)
+) STRICT;
+CREATE TRIGGER discussion_events_no_update BEFORE UPDATE ON discussion_events BEGIN SELECT RAISE(ABORT, 'append only'); END;
+CREATE TRIGGER discussion_events_no_delete BEFORE DELETE ON discussion_events BEGIN SELECT RAISE(ABORT, 'append only'); END;
+CREATE TRIGGER discussion_quarantine_no_update BEFORE UPDATE ON discussion_quarantine BEGIN SELECT RAISE(ABORT, 'append only'); END;
+CREATE TRIGGER discussion_quarantine_no_delete BEFORE DELETE ON discussion_quarantine BEGIN SELECT RAISE(ABORT, 'append only'); END;
+CREATE TRIGGER discussions_no_delete BEFORE DELETE ON discussions BEGIN SELECT RAISE(ABORT, 'append only'); END;
+-- What a discussion is never changes. Its version only grows, and its status only moves forward:
+-- reserved -> running -> ended, or to abandoned once somebody has confirmed how far an interrupted one got.
+CREATE TRIGGER discussions_fixed BEFORE UPDATE ON discussions
+WHEN (NEW.id, NEW.kind, NEW.question, NEW.origin, NEW.principal, NEW.parent_id, NEW.attempt, NEW.decision_seq, NEW.goal_id, NEW.goal_revision, NEW.created_at)
+    IS NOT (OLD.id, OLD.kind, OLD.question, OLD.origin, OLD.principal, OLD.parent_id, OLD.attempt, OLD.decision_seq, OLD.goal_id, OLD.goal_revision, OLD.created_at)
+  OR NEW.version <= OLD.version
+  OR (NEW.status <> OLD.status AND NOT (
+       (OLD.status = 'reserved' AND NEW.status IN ('running','abandoned'))
+    OR (OLD.status = 'running' AND NEW.status IN ('complete','partial','failed','cancelled','abandoned'))))
+BEGIN SELECT RAISE(ABORT, 'discussion is immutable'); END;
+-- At most one discussion is about to ask or asking, whichever process holds it.
+CREATE TRIGGER discussions_one_live BEFORE INSERT ON discussions WHEN NEW.status IN ('reserved','running') BEGIN
+  SELECT RAISE(ABORT, 'another discussion is live') WHERE EXISTS (SELECT 1 FROM discussions WHERE status IN ('reserved','running'));
+END;
+`
+
+const FORMAT = 3
 const MIGRATION_ATTEMPTS = 3
 const LEGACY_TABLES = ['tickets', 'assignments', 'conflicts'] as const
+const LEDGER_TABLES = ['goals', 'events', 'decisions', 'intents', 'runs'] as const
 
 export interface Database {
   readonly path: string
@@ -553,11 +620,13 @@ function migrate(database: Database): void {
         if (format(sql) === FORMAT) return false
         if (pragma(sql, 'data_version') !== seen) return false
         if (backup !== undefined) verifyBackup(sql, backup)
-        if (format(sql) === 0) {
+        const from = format(sql)
+        if (from === 0) {
           sql.exec(SCHEMA)
           sql.exec(LEDGER_SCHEMA)
         }
-        sql.exec(FORMAT2)
+        if (from < 2) sql.exec(FORMAT2)
+        sql.exec(FORMAT3)
         sql.exec('PRAGMA user_version = ' + FORMAT)
         return true
       })
@@ -596,7 +665,9 @@ function verifyBackup(sql: DatabaseSync, backup: string): void {
   const copy = new DatabaseSync(backup, { readOnly: true })
   try {
     if (copy.prepare('PRAGMA integrity_check').get()?.['integrity_check'] !== 'ok') throw new Error('Backup is damaged')
-    for (const table of LEGACY_TABLES) {
+    // From format 1 on, the goals are there to lose as well.
+    const ledger = sql.prepare(`SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'goals'`).get() !== undefined
+    for (const table of [...LEGACY_TABLES, ...ledger ? LEDGER_TABLES : []]) {
       const [rows, copied] = [sql, copy].map(db => num(db.prepare(`SELECT count(*) AS n FROM ${table}`).get()?.['n']))
       if (rows !== copied) throw new Error('Backup does not match the database: ' + table)
     }

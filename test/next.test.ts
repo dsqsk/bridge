@@ -4,7 +4,10 @@ import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promis
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DISCUSSION_LIMITS, outcomes } from '../src/core/discussion.ts'
-import { commandLauncher, nextTask } from '../src/next.ts'
+import { NotBegun } from '../src/discuss.ts'
+import { DiscussionLedger } from '../src/discussion-ledger.ts'
+import { nativeLauncher, nextTask } from '../src/next.ts'
+import { openDatabase } from '../src/store.ts'
 
 const long = '长'.repeat(4000)
 const seats = [
@@ -34,10 +37,10 @@ test('the longest record still fits the question limit, and says what was cut', 
   assert.match(task.question, /已截断/)
 })
 
-test('the command launcher reports unusable clients, and a run without them calls nobody', async t => {
+test('the launcher reports unusable clients, and a run without them begins its reservation and calls nobody', async t => {
   const root = await mkdtemp(join(tmpdir(), 'bridge-next-'))
   t.after(() => rm(root, { recursive: true, force: true }))
-  const launcher = commandLauncher(root)
+  const launcher = nativeLauncher(root)
   await assert.rejects(launcher.check(), /discuss\.json/)
   await mkdir(join(root, '.bridge'))
   await writeFile(join(root, '.bridge/discuss.json'), JSON.stringify({ participants: [
@@ -45,10 +48,19 @@ test('the command launcher reports unusable clients, and a run without them call
   ] }))
   const found = await launcher.check()
   assert.deepEqual(found.map(item => [item.id, item.ready]), [['one', false], ['two', false]])
-  await launcher.run('--live 要不要？')
+  const db = openDatabase(join(root, '.bridge', 'discussions.db'))
+  t.after(() => db.close())
+  const ledger = new DiscussionLedger(db)
+  const started = ledger.start('user:local', 'start-0001', { kind: 'question', question: '--live 要不要？' })
+  assert.ok(started.r === 'accepted')
+  await launcher.run('--live 要不要？', ledger.journal(started.id))
   const [name] = await readdir(join(root, '.bridge/discussions'))
+  assert.equal(name, started.id)
   const saved = JSON.parse(await readFile(join(root, '.bridge/discussions', name!, 'discussion.json'), 'utf8'))
   assert.equal(saved.status, 'failed')
   assert.equal(saved.question, '--live 要不要？')
+  assert.deepEqual([ledger.read(started.id)!.status, ledger.read(started.id)!.asked], ['failed', 0])
   await assert.rejects(readdir(join(root, '.bridge/raw')))
+  // The same reservation again: it was begun, so nothing begins.
+  await assert.rejects(launcher.run('--live 要不要？', ledger.journal(started.id)), NotBegun)
 })

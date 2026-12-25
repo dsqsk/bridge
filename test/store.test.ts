@@ -361,6 +361,8 @@ async function oldDatabase(t: test.TestContext) {
 }
 
 const LEGACY_TABLES = ['tickets', 'assignments', 'conflicts']
+// Added by format 3.
+const DISCUSSION_TABLES = ['discussions', 'discussion_events', 'discussion_quarantine']
 // The columns that old programs know.
 const LEGACY_COLUMNS = {
   tickets: 'id, version, state, body', conflicts: 'id, assignment_id, report, reason, at',
@@ -426,10 +428,10 @@ test('M1 an old database keeps every row, gains empty ledger tables and leaves a
 
   const db = opened(t, path)
   assert.equal(dump(path), before)
-  assert.equal(pragma(path, 'user_version'), 2)
+  assert.equal(pragma(path, 'user_version'), 3)
   const tables = db.sql.prepare(`SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%'`)
     .all().map(row => String(row['name'])).filter(name => !LEGACY_TABLES.includes(name))
-  assert.equal(tables.length, 17)
+  assert.equal(tables.length, 17 + DISCUSSION_TABLES.length)
   for (const name of tables) assert.equal(db.sql.prepare(`SELECT count(*) AS n FROM ${name}`).get()!['n'], 0, name)
   db.close()
 
@@ -449,7 +451,7 @@ test('M1 an old database keeps every row, gains empty ledger tables and leaves a
 test('M1 a new database is created in the new format without a backup', t => {
   const path = tempDb(t)
   opened(t, path).close()
-  assert.equal(pragma(path, 'user_version'), 2)
+  assert.equal(pragma(path, 'user_version'), 3)
   assert.deepEqual(backups(path), [])
 })
 
@@ -486,7 +488,7 @@ test('M2 constant writes stop the migration after three attempts and keep the ol
   assert.deepEqual(backups(path), [])
   restore()
   opened(t, path)
-  assert.equal(pragma(path, 'user_version'), 2)
+  assert.equal(pragma(path, 'user_version'), 3)
 })
 
 for (const [name, match, message] of [
@@ -507,7 +509,7 @@ for (const [name, match, message] of [
     assert.deepEqual(backups(path), [])
 
     opened(t, path)
-    assert.equal(pragma(path, 'user_version'), 2)
+    assert.equal(pragma(path, 'user_version'), 3)
     assert.equal(dump(path), before)
   })
 }
@@ -548,11 +550,11 @@ test('M3 an old program works under the same exclusion as everybody else', async
 test('M4 a newer format is refused and the file is not touched', t => {
   const path = tempDb(t)
   const db = new DatabaseSync(path)
-  db.exec('CREATE TABLE future (x) ; PRAGMA user_version = 3')
+  db.exec('CREATE TABLE future (x) ; PRAGMA user_version = 4')
   db.close()
   assert.throws(() => openDatabase(path), /newer than this program/)
   assert.throws(() => new Store(path), /newer than this program/)
-  assert.equal(pragma(path, 'user_version'), 3)
+  assert.equal(pragma(path, 'user_version'), 4)
   assert.equal(pragma(path, 'journal_mode'), 'delete', 'not even the journal mode changed')
   assert.deepEqual(readdirSync(dirname(path)), [basename(path)])
 })
@@ -627,7 +629,7 @@ for (const [format, program] of [[0, oldProgram], [1, format1Program]] as const)
     assert.deepEqual(backups(path), [])
 
     const db = opened(t, path)
-    assert.equal(pragma(path, 'user_version'), 2)
+    assert.equal(pragma(path, 'user_version'), 3)
     assert.equal(dump(path), before)
     assert.equal(backups(path).length, 1)
     assert.equal(pragma(join(dirname(path), backups(path)[0]!), 'user_version'), format)
@@ -845,4 +847,87 @@ test('rulings are never changed or removed', t => {
   store.resume({ ...by, commandId: 'c1', taskId: 't', version: stopped.version, ruling: { act: 'review_again' } })
   assert.throws(() => db.sql.exec(`UPDATE rulings SET principal = 'x'`), /append only/)
   assert.throws(() => db.sql.exec('DELETE FROM rulings'), /append only/)
+})
+
+// ---------- B13: format 3, discussions in the same file ----------
+
+// A format 2 database as the program before B13 left it: format 3 only adds, so taking the additions away
+// gives exactly its schema. It holds a ticket, a goal and their events.
+function format2Database(t: test.TestContext) {
+  const path = tempDb(t)
+  const db = openDatabase(path)
+  const store = new Store(db)
+  store.create(open(task()))
+  store.claim('engine')
+  db.sql.exec(`INSERT INTO goals (id, version, status, statement, measurement, limits, policy_version, body)
+    VALUES ('g', 1, 'active', '修复导出', '{}', '{}', 'p1', '{"goal":{"goalRevision":1}}')`)
+  db.sql.exec(`INSERT INTO events (goal_id, event_id, digest, kind, principal, body, outcome, at) VALUES ('g', 'e1', 'd', 'create', 'user:kun', '{}', '{}', 1)`)
+  db.sql.exec(DISCUSSION_TABLES.toReversed().map(name => `DROP TABLE ${name};`).join('') + 'PRAGMA user_version = 2')
+  db.close()
+  return path
+}
+const goalRows = (path: string) => {
+  const db = new DatabaseSync(path, { readOnly: true })
+  try {
+    return JSON.stringify(['goals', 'events'].map(name => db.prepare(`SELECT * FROM ${name} ORDER BY 1`).all()))
+  } finally {
+    db.close()
+  }
+}
+
+test('M8 format 2 is upgraded to 3 with a backup; tickets and goals stay, discussions start empty', t => {
+  const path = format2Database(t)
+  const before = [dump(path), goalRows(path)]
+  assert.equal(pragma(path, 'user_version'), 2)
+  const db = opened(t, path)
+  assert.equal(pragma(path, 'user_version'), 3)
+  assert.deepEqual([dump(path), goalRows(path)], before)
+  for (const name of DISCUSSION_TABLES) assert.equal(db.sql.prepare(`SELECT count(*) AS n FROM ${name}`).get()!['n'], 0, name)
+  assert.equal(new Store(db).assignment('t/1')?.status, 'claimed')
+  const [backup, ...rest] = backups(path)
+  assert.deepEqual(rest, [])
+  const copy = join(dirname(path), backup!)
+  assert.equal(pragma(copy, 'user_version'), 2)
+  assert.deepEqual([dump(copy), goalRows(copy)], before)
+  db.close()
+  opened(t, path).close()
+  assert.equal(backups(path).length, 1, 'opening it again does nothing more')
+})
+
+test('M8 an upgrade from format 2 that stops before it is committed leaves format 2 and can be repeated', t => {
+  const path = format2Database(t)
+  const before = [dump(path), goalRows(path)]
+  const restore = intercept(t, /^PRAGMA user_version = /, () => { throw new Error('disk full') })
+  assert.throws(() => openDatabase(path), /disk full/)
+  restore()
+  assert.equal(pragma(path, 'user_version'), 2)
+  assert.deepEqual([dump(path), goalRows(path)], before)
+  const check = new DatabaseSync(path, { readOnly: true })
+  assert.equal(check.prepare(`SELECT count(*) AS n FROM sqlite_schema WHERE name = 'discussions'`).get()!['n'], 0)
+  check.close()
+  assert.deepEqual(backups(path), [])
+  opened(t, path)
+  assert.equal(pragma(path, 'user_version'), 3)
+})
+
+test('M8 a backup that lost goals stops the upgrade from format 2', t => {
+  const path = format2Database(t)
+  intercept(t, /^VACUUM INTO/, original => {
+    original()
+    const copy = new DatabaseSync(join(dirname(path), backups(path)[0]!))
+    copy.exec(`DROP TRIGGER events_no_delete; DELETE FROM events`)
+    copy.close()
+  })
+  assert.throws(() => openDatabase(path), /Backup does not match the database: events/)
+  assert.equal(pragma(path, 'user_version'), 2)
+})
+
+// The program before B13 refuses any format above 2 by the same check as this one, which the old format 1
+// program shows with the real code.
+test('M8 an older program refuses the upgraded file', async t => {
+  const path = tempDb(t)
+  opened(t, path).close()
+  assert.equal(pragma(path, 'user_version'), 3)
+  const Format1 = await format1Program(t)
+  assert.throws(() => new Format1(path), /newer than this program/)
 })
