@@ -20,7 +20,8 @@ import { ParticipantError, type Participant } from './core/discussion.ts'
 // check, an expired pass or a second ask on the same check sends nothing.
 
 // What the billing guard is asked about. The account digest is present for clients whose
-// login status names an account (Claude, agy); Codex is checked against its usage endpoint.
+// login status names an account (Claude, agy); Codex is checked against its usage endpoint,
+// and its billing answer must name the confirmed account digest (see recordedBilling).
 export interface Identity extends Client {
   readonly account?: string
 }
@@ -153,6 +154,9 @@ const ANTIGRAVITY_SETTINGS = {
 
 const CHECK_ATTEMPTS = 3
 
+// The account digest written by accountKey.
+const DIGEST = /^sha256:[0-9a-f]{64}$/
+
 // The check could not get a clear answer, which may be a dropped connection.
 class Unconfirmed extends ParticipantError {}
 
@@ -163,6 +167,7 @@ const REASONS = {
   unchecked: '本次提问前没有通过检查',
   changed: '客户端在检查后发生变化',
   billing: '未确认不会产生额外费用',
+  unbound: '未确认不会产生额外费用：计费结果没有绑定有效的账户摘要，Codex 请用 recordedBilling',
   exhausted: '订阅额度已用完，等待重置',
   timeout: '回答超时',
   quota: '客户端报告额度或频率受限',
@@ -295,6 +300,9 @@ export class NativeParticipant implements Participant {
     if (status.kind !== 'no-extra-charges' || status.version !== version) throw new ParticipantError(REASONS.billing)
     // A confirmation for another account than the login names is no confirmation.
     if (account && status.account !== undefined && status.account !== account) throw new ParticipantError(REASONS.billing)
+    // Codex names no account at login, so only the billing answer can bind the pass to one.
+    // Without a valid digest a switch of account and confirmation would go unseen.
+    if (status.account !== undefined ? !DIGEST.test(status.account) : !this.#adapter.account) throw new ParticipantError(REASONS.unbound)
     return { account, billed: status.account }
   }
 

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { chmod, copyFile, mkdir, mkdtemp, readFile, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
-import { accountKey } from '../src/codex-billing.ts'
+import { accountKey, quotaBilling, readConfirmation } from '../src/codex-billing.ts'
 import type { BillingStatus } from '../src/codex.ts'
 import { ParticipantError, PROPOSAL_SCHEMA } from '../src/core/discussion.ts'
 import { discuss } from '../src/discuss.ts'
@@ -44,12 +44,15 @@ const ENV = (home: string) => ({
   ANTHROPIC_BASE_URL: 'https://example.invalid', GEMINI_API_KEY: 'x', AGY_ADC_AUTH: 'true',
 })
 
+// The account a codex confirmation names in these tests.
+const CODEX_ACCOUNT = accountKey('acct-1')
+
 // A statement for the given real path; codex has no account in its login status, so its
-// test billing only checks path and version.
+// test billing checks path and version and names the confirmed account, as recordedBilling does.
 function billingFor(family: Family, path: string): NativeOptions['billing'] {
   if (family !== 'codex') return statedBilling({ path, version: '1.0.0', account: ACCOUNTS[family]!, confirmedAt: recent() })
   return async item => item.path === path && item.version === '1.0.0'
-    ? { kind: 'no-extra-charges', version: item.version, checkedAt: recent() } : { kind: 'unknown' }
+    ? { kind: 'no-extra-charges', version: item.version, checkedAt: recent(), account: CODEX_ACCOUNT } : { kind: 'unknown' }
 }
 
 async function setup(t: TestContext, family: Family, scenario: object = {}, over: Partial<NativeOptions> = {}) {
@@ -320,6 +323,63 @@ test('codex: version, account, confirmation and quota are checked again right be
   await assert.rejects(participant.ask('q', SCHEMA, live()), fails(/没有通过检查/), 'a refused ask still spent the pass')
 })
 
+test('codex: a billing answer without a valid account digest issues no pass, and points to recordedBilling', async t => {
+  const dir = await realpath(await mkdtemp(join(tmpdir(), 'bridge-codex-')))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const script = join(dir, 'codex.js')
+  await copyFile(join(import.meta.dirname, 'fixtures', 'fake-codex.cjs'), script)
+  await chmod(script, 0o755)
+  const credits = { hasCredits: false, unlimited: false, balance: null }
+  const limits = (accountId: string) => ({
+    ordinaryUsageAllowed: true, accountId, rateLimitsByLimitId: null,
+    rateLimits: { limitId: 'codex', primary: { usedPercent: 1 }, secondary: { usedPercent: 1 }, credits, spendControlReached: null, rateLimitReachedType: null },
+  })
+  const events = [{ type: 'turn.started' }, { type: 'item.completed', item: { id: '1', type: 'agent_message', text: '{"ok":true}' } }, { type: 'turn.completed' }]
+  const use = (account: string) => Promise.all([
+    writeFile(join(dir, 'scenario.json'), JSON.stringify({ mode: 'events', events, limits: limits(account) })),
+    writeFile(file, JSON.stringify({ version: '0.163.0', account: accountKey(account), autoTopUpOff: true, confirmedAt: recent(), path: script })),
+  ])
+  const file = join(dir, 'confirmation.json')
+  const calls = async () => (await readFile(join(dir, 'calls.jsonl'), 'utf8').catch(() => '')).split('\n').filter(Boolean).length
+  const make = (billing: NativeOptions['billing']) => new NativeParticipant('codex', { id: 'codex', executable: script, killGraceMs: 200, billing, env: ENV(dir) })
+  const unbound = fails(/账户摘要.*recordedBilling/)
+
+  // The old wiring: the shared guard passed in directly. Its answer names no account, so
+  // switching account and confirmation together between check and ask would go unseen.
+  const direct = make(quotaBilling({ confirmation: () => readConfirmation(file) }))
+  await use('acct-1')
+  await assert.rejects(direct.check(live()), unbound, 'the shared guard alone')
+  await use('acct-2')
+  await assert.rejects(direct.ask('q', SCHEMA, live()), fails(/没有通过检查/))
+
+  // A hand-written guard: a missing or malformed digest is refused the same way.
+  const answer = (account?: string): NativeOptions['billing'] => async item =>
+    ({ kind: 'no-extra-charges', version: item.version, checkedAt: recent(), ...(account === undefined ? {} : { account }) })
+  for (const account of [undefined, '', 'acct-1', 'sha256:' + 'A'.repeat(64), 'sha256:' + 'a'.repeat(63), accountKey('acct-1').toUpperCase()]) {
+    const participant = make(answer(account))
+    await assert.rejects(participant.check(live()), unbound, JSON.stringify(account))
+    await assert.rejects(participant.ask('q', SCHEMA, live()), fails(/没有通过检查/))
+  }
+  assert.equal(await calls(), 0, 'nothing was sent without a bound account')
+
+  // The same files through recordedBilling: the normal path still asks, and the counterexample is caught.
+  const recorded = make(recordedBilling(file))
+  await use('acct-1')
+  await recorded.check(live())
+  assert.deepEqual(await recorded.ask('q', SCHEMA, live()), { ok: true })
+  assert.equal(await calls(), 1)
+  await use('acct-1')
+  await recorded.check(live())
+  await use('acct-2')
+  await assert.rejects(recorded.ask('q', SCHEMA, live()), fails(/发生变化/), 'account and confirmation switched together')
+  assert.equal(await calls(), 1)
+  // A hand-written guard with a valid digest also passes.
+  const bound = make(answer(accountKey('acct-1')))
+  await bound.check(live())
+  assert.deepEqual(await bound.ask('q', SCHEMA, live()), { ok: true })
+  assert.equal(await calls(), 2)
+})
+
 test('claude and agy: login account and statement are checked again right before the question', async t => {
   for (const family of ['claude', 'antigravity'] as const) {
     const other = family === 'claude'
@@ -409,7 +469,7 @@ test('a dropped connection in the free checks is tried again, at most three time
     const { participant } = await setup(t, 'codex', {}, {
       billing: async item => {
         const kind = kinds[asked++]
-        return (kind === 'no-extra-charges' ? { kind, version: item.version, checkedAt: '' } : { kind }) as BillingStatus
+        return (kind === 'no-extra-charges' ? { kind, version: item.version, checkedAt: '', account: CODEX_ACCOUNT } : { kind }) as BillingStatus
       },
     })
     const passed = await participant.check(live()).then(() => true, () => false)
