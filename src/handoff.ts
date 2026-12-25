@@ -816,19 +816,22 @@ export class Handoff {
 
   // A hand-over that takes no answer now. Only the seat it went to, in its role and with the principal the ledger
   // recorded, learns more (B15-10): the same answer again is a duplicate, or refused again if it was refused; a
-  // different one is a conflict. None takes effect. Told apart by the journal, also after a restart.
+  // different one is a conflict. None takes effect. Told apart by the journal, also after a restart. The role is
+  // the one the run was claimed for, read from the purpose of its intent in the ledger: a seat whose role changed
+  // since, or a call of the other role, learns nothing of the old hand-over (B15-16).
   #late(tokenDigest: string, key: string, role: Profile['role'], answer: string): AnswerResult {
     const dead = this.#dead.get(tokenDigest)
     const own = this.journal.entries.filter(item => item.tokenDigest === tokenDigest)
     const offered = own.find(item => item.kind === 'offered')
     const seat = [...this.#seats.values()].find(item => safeEqual(item.key, key))
     const last = own.findLast(item => ANSWERS.has(item.kind))
+    const was = offered ? this.#claimedAs(offered) : undefined
     let why: string
     let refused: RefusalReason | undefined
     if (!offered) why = 'unknown_token'
     else if (!seat || seat.profile.id !== offered.seat) why = 'bad_key'
-    else if (seat.profile.role !== role) why = 'wrong_role'
-    else if (seat.profile.principal !== this.#principalOf(offered)) why = 'identity_mismatch'
+    else if (seat.profile.role !== role || (was !== undefined && was.role !== role)) why = 'wrong_role'
+    else if (seat.profile.principal !== was?.principal) why = 'identity_mismatch'
     else if (last?.answer === undefined) why = dead?.why ?? 'restarted'
     else if (last.answer !== answer) why = 'conflict'
     else if (last.kind === 'leak') {
@@ -845,10 +848,13 @@ export class Handoff {
     return { r: 'rejected', reason: why, text }
   }
 
-  // Who the ledger says does the run of a hand-over.
-  #principalOf(offered: Entry): string | undefined {
+  // Who the ledger says does the run of a hand-over, and the role it was claimed for (none for a check).
+  #claimedAs(offered: Entry): { principal: string, role: Profile['role'] | undefined } | undefined {
     if (offered.goalId === undefined || !this.#read().goal(offered.goalId)) return undefined
-    return this.#read().runs(offered.goalId).find(run => run.id === offered.runId)?.principal
+    const run = this.#read().runs(offered.goalId).find(item => item.id === offered.runId)
+    if (!run) return undefined
+    const purpose = this.#read().intents(offered.goalId).find(item => item.id === run.intentId)?.purpose
+    return { principal: run.principal, role: purpose === 'work' ? 'author' : purpose === 'review' ? 'reviewer' : undefined }
   }
 
   // Decoys that must not come back: any author's of the goal for a reviewer, another project's for everyone.

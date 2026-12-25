@@ -4,6 +4,8 @@ import { spawn, spawnSync } from 'node:child_process'
 import { appendFileSync, existsSync, linkSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
+import { createHash } from 'node:crypto'
+import { DatabaseSync } from 'node:sqlite'
 import { execFile } from 'node:child_process'
 import {
   ASK, AUTHOR, canaryOf, config, FILE, goal, LIMITS, projectCanaryOf, REVIEWER, RIGHT, where as place, WRONG, type Variant, type Where,
@@ -952,6 +954,126 @@ test('B15-15 a journal with another name is neither read, cut nor added to, for 
   rmSync(moved)
   assert.throws(() => bench.handoff.journal.add({ kind: 'step', goalId: 'g', step: 'idle' }), /被替换/)
   assert.ok(readFileSync(path).equals(before))
+})
+
+// ---------- B15-16, B15-17: history read back from the ledger file, read only ----------
+
+// The ledger file as it is on disk, opened read only: nothing here can write.
+function onDisk(where: Where) {
+  const db = new DatabaseSync(join(where.stateDir, 'bridge.db'), { readOnly: true })
+  try {
+    const rows = (sql: string) => db.prepare(sql).all().map(row => JSON.stringify(row))
+    return {
+      format: Number((db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version),
+      policy: rows("SELECT policy_version FROM goals WHERE id = 'g'"),
+      events: rows("SELECT seq, event_id, digest, kind, principal, body, outcome, at FROM events WHERE goal_id = 'g' ORDER BY seq"),
+      decisions: rows("SELECT id, event_seq, kind, goal_revision, principal, body FROM decisions WHERE goal_id = 'g' ORDER BY event_seq, id"),
+      intents: rows("SELECT * FROM intents WHERE goal_id = 'g' ORDER BY seq"),
+      runs: rows("SELECT * FROM runs WHERE goal_id = 'g' ORDER BY id"),
+      rules: db.prepare("SELECT body FROM decisions WHERE goal_id = 'g' AND kind = 'rules' ORDER BY event_seq").all()
+        .map(row => (JSON.parse(String(row.body)) as { version: number }).version),
+    }
+  } finally { db.close() }
+}
+const purposeOf = (where: Where, runId: number) => {
+  const db = new DatabaseSync(join(where.stateDir, 'bridge.db'), { readOnly: true })
+  try {
+    return (db.prepare('SELECT i.purpose FROM runs r JOIN intents i ON i.id = r.intent_id WHERE r.id = ?').get(runId) as { purpose: string }).purpose
+  } finally { db.close() }
+}
+// Every evidence file the engine and the trusted check wrote, by name and digest.
+const evidenceOf = ({ base, stateDir }: Where) => [join(stateDir, 'evidence'), join(base, 'evidence')].flatMap(dir =>
+  existsSync(dir) ? readdirSync(dir).sort().map(name => name + ' ' + createHash('sha256').update(readFileSync(join(dir, name))).digest('hex')) : [])
+
+test('B15-16 a seat turned reviewer since learns nothing of its author hand-overs, answered or held, across a restart', async t => {
+  const turned: Variant = { author: { role: 'reviewer' } }
+  const evidence = [FILE + ' 已导出']
+
+  // Answered, then restarted with the same seat, number and principal as a reviewer, and a new key.
+  const where = dirs(t)
+  let bench = await open(t, where)
+  await create(bench)
+  const packet = work(await bench.a.pull())
+  write(where, RIGHT)
+  assert.equal(stepOf(await bench.a.submit(packet.token, evidence)), 'run_reported')
+  await bench.close()
+  assert.equal(purposeOf(where, packet.runId), 'work', 'the ledger claimed the run for an author')
+  bench = await open(t, where, turned)
+  const seen = runs(bench)
+  const reviewer = bench.seat({ ...AUTHOR, role: 'reviewer' })
+  assert.equal(reasonOf(await reviewer.review(packet.token, 'pass')), 'wrong_role', 'was conflict')
+  assert.equal(reasonOf(await reviewer.review(packet.token, 'revise')), 'wrong_role')
+  assert.equal(reasonOf(await reviewer.submit(packet.token, evidence)), 'wrong_role', 'not the role of the seat now either')
+  assert.deepEqual(kinds(bench, 'late').map(item => item.reason), ['wrong_role', 'wrong_role', 'wrong_role'])
+  assert.deepEqual(runs(bench), seen, 'nothing took effect')
+  await bench.close()
+  // Control: the seat in its old role replays as before.
+  bench = await open(t, where)
+  assert.equal((await bench.a.submit(packet.token, evidence)).r, 'duplicate')
+  assert.equal(reasonOf(await bench.a.submit(packet.token, [FILE + ' 改了说法'])), 'conflict')
+  assert.deepEqual(runs(bench), seen)
+
+  // Held when the engine stopped, then restarted with the seat turned reviewer.
+  const held = dirs(t)
+  let holder = await open(t, held)
+  await create(holder)
+  const token = work(await holder.a.pull()).token
+  await holder.close()
+  holder = await open(t, held, turned)
+  const kept = runs(holder)
+  assert.equal(reasonOf(await holder.seat({ ...AUTHOR, role: 'reviewer' }).review(token, 'pass')), 'wrong_role', 'was restarted')
+  assert.deepEqual(runs(holder), kept)
+  await holder.close()
+  holder = await open(t, held)
+  assert.equal(reasonOf(await holder.a.submit(token, evidence)), 'restarted', 'control: the old role still learns it was restarted')
+  assert.deepEqual(runs(holder), kept)
+})
+
+test('B15-17 the goal rules change and the engine restarts: past events, intents, runs and evidence stay, replay calls nobody', async t => {
+  const where = dirs(t)
+  let bench = await open(t, where)
+  await create(bench)
+  const packet = work(await bench.a.pull())
+  write(where, RIGHT)
+  assert.equal(stepOf(await bench.a.submit(packet.token)), 'run_reported')
+  const blind = work(await bench.b.pull())
+  assert.equal(stepOf(await bench.b.review(blind.token, 'pass')), 'run_reported')
+  const traced = bench.handoff.trace('g')
+  await bench.close()
+  const before = onDisk(where)
+  const files = evidenceOf(where)
+  assert.ok(files.length > 0, 'the trusted check left evidence')
+  // Format of the ledger file, policy of the goal, rules of the goal: three different things.
+  assert.deepEqual([before.format, before.policy, before.rules], [3, [JSON.stringify({ policy_version: 'p1' })], []])
+
+  // Rules version 1 on the same goal, then a restart.
+  bench = await open(t, where)
+  const changed = bench.runtime.command('kun', 'rules-1', { kind: 'rules', goalId: 'g', goalRevision: traced.goalRevision, version: 1, rules: [] })
+  assert.equal(changed.r, 'accepted', JSON.stringify(changed))
+  await bench.close()
+  bench = await open(t, where)
+  const after = onDisk(where)
+  assert.deepEqual([after.format, after.policy, after.rules], [before.format, before.policy, [1]], 'only the rules version moved')
+  assert.deepEqual(after.events.slice(0, before.events.length), before.events, 'past events byte for byte')
+  assert.equal(after.events.length, before.events.length + 1, 'one event: the rules change')
+  assert.deepEqual(after.decisions.slice(0, before.decisions.length), before.decisions)
+  assert.deepEqual([after.intents, after.runs], [before.intents, before.runs], 'nothing was redone under the new rules')
+  const changedAt = (JSON.parse(after.events.at(-1)!) as { at: number }).at
+  assert.ok(after.runs.every(row => (JSON.parse(row) as { claimed_at: number }).claimed_at <= changedAt), 'every run was claimed under rules version 0')
+  assert.equal(purposeOf(where, packet.runId), 'work')
+  assert.equal(purposeOf(where, blind.runId), 'review')
+  assert.deepEqual(evidenceOf(where), files)
+
+  // The same old answers again: duplicates, no new run, no new client call.
+  assert.equal((await bench.a.submit(packet.token)).r, 'duplicate')
+  assert.equal((await bench.b.review(blind.token, 'pass')).r, 'duplicate')
+  assert.deepEqual([(await bench.a.pull()).r, (await bench.b.pull()).r], ['none', 'none'])
+  const replayed = bench.handoff.trace('g')
+  assert.deepEqual(replayed.runs, traced.runs)
+  assert.deepEqual(replayed.calls, { ...traced.calls, late: traced.calls.late + 2 })
+  assert.deepEqual([replayed.policyVersion, replayed.formats], ['p1', { journal: FORMAT, entries: [FORMAT] }])
+  await bench.close()
+  assert.deepEqual([onDisk(where).intents, onDisk(where).runs], [before.intents, before.runs])
 })
 
 // ---------- The entry for clients ----------
