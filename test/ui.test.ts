@@ -154,6 +154,36 @@ test('an unscored review never sends authors, stances or conclusions', async t =
   assert.ok(!/的主张|"participant"/.test(JSON.stringify(running)))
 })
 
+test('a partial, failed or cancelled review keeps authors and conclusions back, but shows its state and reasons', async t => {
+  const { id, directory, get } = await setup(t, 'review')
+  const file = join(directory, 'discussion.json')
+  const complete = JSON.parse(await readFile(file, 'utf8'))
+  for (const status of ['partial', 'failed', 'cancelled']) {
+    const saved = structuredClone(complete)
+    saved.status = status
+    delete saved.seats[1].critique
+    saved.failures = [{ name: 'B', phase: 'critique', reason: '客户端输出无法解析' }]
+    await writeFile(file, JSON.stringify(saved))
+    const { code, body } = await get('/api/discussions/' + id)
+    assert.equal(code, 200, status)
+    assert.equal(body.status, status)
+    assert.equal(body.blind, true, status)
+    assert.deepEqual(body.failures, [{ name: 'B', phase: 'critique', reason: '客户端输出无法解析' }])
+    assert.deepEqual(body.seats, [{ name: 'A', proposed: true, critiqued: true }, { name: 'B', proposed: true, critiqued: false }])
+    assert.equal(body.findings, undefined)
+    assert.deepEqual(body.outcomes, [])
+    assert.ok(!/"participant"|"stance"|甲|乙|的主张|的结论|理由/.test(JSON.stringify(body)), status)
+  }
+  // An ordinary discussion that ended partial still shows everything.
+  const question = await setup(t)
+  const plain = join(question.directory, 'discussion.json')
+  await writeFile(plain, (await readFile(plain, 'utf8')).replace('"complete"', '"partial"'))
+  const { body } = await question.get('/api/discussions/' + question.id)
+  assert.equal(body.blind, false)
+  assert.equal(body.seats[0].participant, '甲')
+  assert.equal(body.seats[0].proposal.position, '甲 的结论')
+})
+
 test('a review whose findings name their author stays hidden, gets no sheet and cannot be scored', async t => {
   const { id, directory, get, put } = await setup(t, 'review')
   const file = join(directory, 'discussion.json')

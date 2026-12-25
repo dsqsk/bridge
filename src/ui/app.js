@@ -101,7 +101,7 @@ function renderView(view) {
     view.findings && score(view),
     view.unscorable && el('p', { class: 'warn' }, '有参与者在意见里透露了身份，这场审阅不能作为盲样打分，所以不生成打分表，页面也不显示作者和互评。确实要看时，打开记录目录里的 report.md。'),
     view.comparison && compared(view),
-    review && settled && view.status !== 'complete' && el('p', { class: 'warn' }, '这次审阅没有完整结束，不能计入对照实验。是否补做由你决定。'),
+    review && settled && view.status !== 'complete' && el('p', { class: 'warn' }, '这次审阅没有完整结束，不能计入对照实验，页面也不显示作者、意见和互评。是否补做由你决定。'),
     !review && settled && voices.length > 0 && decide(view, voices),
     view.decision && nextStep(view),
     !review && settled && !voices.length && el('p', { class: 'quiet' }, '没有收到任何回答，所以没有需要你决定的内容。'),

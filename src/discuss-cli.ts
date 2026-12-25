@@ -73,6 +73,13 @@ if (!values.live) {
     // Authors, stances and critiques would spoil the blind score.
     console.log('审阅已完成。打分前不显示作者、互评和报告。')
     console.log('打分：在网页打开这场审阅，或运行 npm run experiment -- sheet ' + directory)
+  } else if (discussion.kind === 'review') {
+    // Never scored, still never shown unasked: only the state and the fixed failure reasons.
+    console.log('审阅未完整结束（' + discussion.status + '），不能打分，也不显示作者、意见和互评。')
+    for (const { name, phase, reason } of discussion.failures) {
+      console.log('- 参与者 ' + name + ' 在' + (phase === 'propose' ? '独立回答' : '互相质疑') + '阶段停止：' + reason)
+    }
+    console.log('确实要看时，打开记录目录里的 report.md。')
   } else {
     console.log(await readFile(join(directory, 'report.md'), 'utf8'))
   }

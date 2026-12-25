@@ -119,8 +119,9 @@ export async function readDiscussion(dir: string, id: string): Promise<Discussio
     }
     const stage = (seat: { proposal?: Proposal, critique?: Critique }) => ({ proposed: !!seat.proposal, critiqued: !!seat.critique })
     const comparison = kind === 'review' && saved.status === 'complete' ? await readComparison(directory, saved) : undefined
-    // A review that ended incomplete is never scored, so nothing is left to protect.
-    const blind = kind === 'review' && !comparison && (saved.status === 'running' || saved.status === 'complete')
+    // Only a scored review shows authors and critiques. One that ended partial, failed or
+    // cancelled is never scored, so it stays blind: status, stages and fixed failure reasons.
+    const blind = kind === 'review' && !comparison
     if (blind) return {
       ...base, blind, decided: false, outcomes: [], seats: seats.map(seat => ({ name: seat.name, ...stage(seat) })),
       ...(saved.status !== 'complete' ? {} : exposed(saved).length ? { unscorable: true as const } : { findings: readFindings(blindSheet(saved)) }),

@@ -14,7 +14,9 @@ import { ParticipantError, type Participant } from './core/discussion.ts'
 //
 // A question goes only to the client a check verified for it. A successful check leaves one
 // pass bound to the real path, the file at that path, the version, the account digest and
-// the billing confirmation. The next ask spends it. A changed launcher, a failed or missing
+// the billing confirmation. The next ask spends it, then runs the same checks again right
+// before sending: every one must pass and match the pass. A changed launcher, version,
+// login or confirmed account, a withdrawn or expired confirmation, a failed or missing
 // check, an expired pass or a second ask on the same check sends nothing.
 
 // What the billing guard is asked about. The account digest is present for clients whose
@@ -29,7 +31,7 @@ export interface NativeOptions {
   readonly executable: string
   // Asked during every check, after version and login. There is no default: without a
   // confirmation that extra charges are ruled out, nothing runs.
-  readonly billing: (client: Identity, signal: AbortSignal) => Promise<BillingStatus>
+  readonly billing: (client: Identity, signal: AbortSignal) => Promise<Billing>
   readonly model?: string
   readonly env?: Readonly<Record<string, string | undefined>>
   readonly timeoutMs?: number
@@ -43,6 +45,10 @@ export interface NativeOptions {
 }
 
 export type Family = 'codex' | 'claude' | 'antigravity'
+
+// A billing answer may also name the account digest its confirmation was made for. The pass
+// is bound to it, so another login with its own new confirmation still counts as a change.
+export type Billing = BillingStatus & { readonly account?: string }
 
 interface Invocation {
   readonly args: readonly string[]
@@ -175,13 +181,24 @@ interface FileId {
   readonly ctimeMs: number
 }
 
-interface Pass extends FileId {
+// What one run of the checks verified.
+interface Grant extends FileId {
   readonly path: string
+  readonly version: string
+  // Login account digest (Claude, agy) and the account the billing confirmation names.
+  readonly account: string | undefined
+  readonly billed: string | undefined
+}
+
+interface Pass extends Grant {
   readonly at: number
 }
 
 const sameFile = (a: FileId, b: FileId) =>
   a.dev === b.dev && a.ino === b.ino && a.size === b.size && a.mtimeMs === b.mtimeMs && a.ctimeMs === b.ctimeMs
+
+const sameGrant = (a: Grant, b: Grant) =>
+  a.path === b.path && sameFile(a, b) && a.version === b.version && a.account === b.account && a.billed === b.billed
 
 export class NativeParticipant implements Participant {
   readonly id: string
@@ -217,6 +234,11 @@ export class NativeParticipant implements Participant {
     this.#pass = undefined
     this.#observed = undefined
     const turn = ++this.#checks
+    const grant = await this.#verify(signal)
+    if (turn === this.#checks) this.#pass = Object.freeze({ ...grant, at: this.#now() })
+  }
+
+  async #verify(signal: AbortSignal): Promise<Grant> {
     const { path, file } = await this.#resolve()
     const version = await this.#run(path, ['--version'], '', tmpdir(), 30_000, signal)
     const found = this.#adapter.version.exec(version.stdout)?.[1]
@@ -224,9 +246,10 @@ export class NativeParticipant implements Participant {
 
     // Both checks go over the network but call no model, so a dropped connection is worth
     // another try. Each try still needs a clear yes; a clear no on charges or quota is final.
+    let bound: { account: string | undefined, billed: string | undefined }
     for (let attempt = 1; ; attempt++) {
       try {
-        await this.#authorize(path, found, signal)
+        bound = await this.#authorize(path, found, signal)
         break
       } catch (error) {
         if (!(error instanceof Unconfirmed) || attempt === CHECK_ATTEMPTS) throw error
@@ -235,10 +258,10 @@ export class NativeParticipant implements Participant {
     // Every probe above ran this file; the launcher must still name it, unchanged.
     const after = await this.#resolve()
     if (after.path !== path || !sameFile(after.file, file)) throw new ParticipantError(REASONS.changed)
-    if (turn === this.#checks) this.#pass = Object.freeze({ path, ...file, at: this.#now() })
+    return { path, ...file, version: found, ...bound }
   }
 
-  async #authorize(path: string, version: string, signal: AbortSignal): Promise<void> {
+  async #authorize(path: string, version: string, signal: AbortSignal): Promise<{ account: string | undefined, billed: string | undefined }> {
     const login = await this.#run(path, this.#adapter.loginArgs, '', tmpdir(), 30_000, signal)
     let loggedIn = false
     try {
@@ -261,7 +284,7 @@ export class NativeParticipant implements Participant {
     }
     this.#observed = Object.freeze({ path, version, ...(account ? { account } : {}) })
 
-    let status: BillingStatus | undefined
+    let status: Billing | undefined
     try {
       status = await this.#options.billing(Object.freeze({ path, version, env: this.#env, ...(account ? { account } : {}) }), signal)
     } catch {
@@ -270,6 +293,9 @@ export class NativeParticipant implements Participant {
     if (status?.kind === 'exhausted') throw new ParticipantError(REASONS.exhausted)
     if (status === undefined || status.kind === 'unknown') throw new Unconfirmed(REASONS.billing)
     if (status.kind !== 'no-extra-charges' || status.version !== version) throw new ParticipantError(REASONS.billing)
+    // A confirmation for another account than the login names is no confirmation.
+    if (account && status.account !== undefined && status.account !== account) throw new ParticipantError(REASONS.billing)
+    return { account, billed: status.account }
   }
 
   async ask(prompt: string, schema: object, signal: AbortSignal): Promise<unknown> {
@@ -279,6 +305,9 @@ export class NativeParticipant implements Participant {
     if (!pass || this.#now() - pass.at > (this.#options.checkTtlMs ?? 10 * 60_000)) throw new ParticipantError(REASONS.unchecked)
     const { path, file } = await this.#resolve()
     if (path !== pass.path || !sameFile(file, pass)) throw new ParticipantError(REASONS.changed)
+    // The pass may be minutes old: version, login and billing are asked again, right now,
+    // and must name the same client and account the check saw. Any failure sends nothing.
+    if (!sameGrant(await this.#verify(signal), pass)) throw new ParticipantError(REASONS.changed)
     const home = await mkdtemp(join(await realpath(tmpdir()), 'bridge-discuss-'))
     try {
       const dirs = { cwd: join(home, 'empty'), control: join(home, 'control') }
@@ -343,21 +372,28 @@ export function statedBilling(stated: Statement | undefined,
     const at = Date.parse(stated?.confirmedAt ?? '')
     if (!stated || stated.path !== client.path || stated.version !== client.version || !client.account || stated.account !== client.account
       || !Number.isFinite(at) || at > now() || now() - at > maxAgeMs) return { kind: 'unknown' }
-    return { kind: 'no-extra-charges', version: stated.version, checkedAt: stated.confirmedAt }
+    return { kind: 'no-extra-charges', version: stated.version, checkedAt: stated.confirmedAt, account: stated.account }
   }
 }
 
 // Codex: the record its confirmation script wrote, read again on every check. quotaBilling
 // matches version and account against the live usage endpoint; the record must also name
-// the real path the check just verified.
+// the real path the check just verified. The answer names the confirmed account, which the
+// live endpoint just matched, so the pass stays bound to that account.
 export function recordedBilling(file: string, options: Omit<QuotaOptions, 'confirmation'> = {}): NativeOptions['billing'] {
-  return (client, signal) => quotaBilling({
-    ...options,
-    confirmation: async () => {
-      const stored = await readConfirmation(file)
-      return stored && stored.path === client.path ? stored : undefined
-    },
-  })(client, signal)
+  return async (client, signal) => {
+    let account: string | undefined
+    const status = await quotaBilling({
+      ...options,
+      confirmation: async () => {
+        const stored = await readConfirmation(file)
+        account = stored?.account
+        return stored && stored.path === client.path ? stored : undefined
+      },
+    })(client, signal)
+    if (status.kind !== 'no-extra-charges') return status
+    return account ? { ...status, account } : { kind: 'unknown' }
+  }
 }
 
 function record(value: unknown): Record<string, unknown> {

@@ -7,7 +7,7 @@ import { accountKey } from '../src/codex-billing.ts'
 import type { BillingStatus } from '../src/codex.ts'
 import { ParticipantError, PROPOSAL_SCHEMA } from '../src/core/discussion.ts'
 import { discuss } from '../src/discuss.ts'
-import { NativeParticipant, recordedBilling, statedBilling, type Family, type Identity, type NativeOptions } from '../src/participants.ts'
+import { NativeParticipant, recordedBilling, statedBilling, type Family, type Identity, type NativeOptions, type Statement } from '../src/participants.ts'
 
 const FAMILIES: Family[] = ['codex', 'claude', 'antigravity']
 const SCHEMA = { type: 'object' }
@@ -277,6 +277,72 @@ test('codex: the confirmation record must name the real path the check verified'
   assert.equal(await check({ path: join(dir, 'a', 'codex.js') }), false, 'a record for another path')
   assert.equal(await check({ account: accountKey('acct-2') }), false, 'a record for another account')
   assert.equal(await check({ version: '0.162.0' }), false, 'a record for another version')
+})
+
+test('codex: version, account, confirmation and quota are checked again right before the question', async t => {
+  const dir = await realpath(await mkdtemp(join(tmpdir(), 'bridge-codex-')))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const script = join(dir, 'codex.js')
+  await copyFile(join(import.meta.dirname, 'fixtures', 'fake-codex.cjs'), script)
+  await chmod(script, 0o755)
+  const credits = { hasCredits: false, unlimited: false, balance: null }
+  const limits = (accountId: string, used = 1) => ({
+    ordinaryUsageAllowed: true, accountId, rateLimitsByLimitId: null,
+    rateLimits: { limitId: 'codex', primary: { usedPercent: used }, secondary: { usedPercent: 1 }, credits, spendControlReached: null, rateLimitReachedType: null },
+  })
+  const events = [{ type: 'turn.started' }, { type: 'item.completed', item: { id: '1', type: 'agent_message', text: '{"ok":true}' } }, { type: 'turn.completed' }]
+  // The launcher file itself never changes: only what the fake service and the record say.
+  const scenario = (value: object) => writeFile(join(dir, 'scenario.json'), JSON.stringify({ mode: 'events', events, limits: limits('acct-1'), ...value }))
+  const file = join(dir, 'confirmation.json')
+  const confirm = (account = 'acct-1', version = '0.163.0') =>
+    writeFile(file, JSON.stringify({ version, account: accountKey(account), autoTopUpOff: true, confirmedAt: recent(), path: script }))
+  const calls = async () => (await readFile(join(dir, 'calls.jsonl'), 'utf8').catch(() => '')).split('\n').filter(Boolean).length
+  const participant = new NativeParticipant('codex', { id: 'codex', executable: script, killGraceMs: 200, billing: recordedBilling(file), env: ENV(dir) })
+  const after = async (change: () => Promise<unknown>) => {
+    await scenario({})
+    await confirm()
+    await participant.check(live())
+    await change()
+    return participant.ask('q', SCHEMA, live())
+  }
+
+  assert.deepEqual(await after(async () => {}), { ok: true }, 'nothing changed')
+  assert.equal(await calls(), 1)
+  await assert.rejects(after(() => scenario({ limits: limits('acct-2') })), fails(/费用/), 'another login')
+  await assert.rejects(after(() => Promise.all([scenario({ limits: limits('acct-2') }), confirm('acct-2')])), fails(/发生变化/), 'another login with its own confirmation')
+  await assert.rejects(after(() => scenario({ version: '2.0.0' })), fails(/费用/), 'another version')
+  await assert.rejects(after(() => Promise.all([scenario({ version: '2.0.0' }), confirm('acct-1', '2.0.0')])), fails(/发生变化/), 'another version with its own confirmation')
+  await assert.rejects(after(() => rm(file)), fails(/费用/), 'confirmation withdrawn')
+  await assert.rejects(after(() => writeFile(file, '{}')), fails(/费用/), 'confirmation broken')
+  await assert.rejects(after(() => scenario({ limits: limits('acct-1', 100) })), fails(/用完/), 'quota used up')
+  await assert.rejects(after(() => scenario({ appServer: 'error' })), fails(/费用/), 'quota unreadable')
+  assert.equal(await calls(), 1, 'no change was asked a question')
+  await assert.rejects(participant.ask('q', SCHEMA, live()), fails(/没有通过检查/), 'a refused ask still spent the pass')
+})
+
+test('claude and agy: login account and statement are checked again right before the question', async t => {
+  for (const family of ['claude', 'antigravity'] as const) {
+    const other = family === 'claude'
+      ? JSON.stringify({ loggedIn: true, authMethod: 'claude.ai', apiProvider: 'firstParty', email: 'other@example.invalid' })
+      : 'Signed in as other (Google OAuth).'
+    let statement: Statement | undefined
+    const { participant, calls, fake } = await setup(t, family, {}, { billing: (item, signal) => statedBilling(statement)(item, signal) })
+    const after = async (change: () => unknown) => {
+      await fake.scenario({})
+      statement = { path: fake.script, version: '1.0.0', account: ACCOUNTS[family]!, confirmedAt: recent() }
+      await participant.check(live())
+      await change()
+      return participant.ask('q', SCHEMA, live())
+    }
+    assert.deepEqual(await after(() => {}), { ok: true }, family + ' unchanged')
+    await assert.rejects(after(() => fake.scenario({ login: other })), fails(/费用/), family + ' another login')
+    const otherKey = accountKey(family === 'claude' ? 'other@example.invalid' : 'other')
+    await assert.rejects(after(async () => { await fake.scenario({ login: other }); statement = { ...statement!, account: otherKey } }),
+      fails(/发生变化/), family + ' another login with its own statement')
+    await assert.rejects(after(() => { statement = undefined }), fails(/费用/), family + ' statement withdrawn')
+    await assert.rejects(after(() => fake.scenario({ login: 'Signed out' })), fails(/登录/), family + ' logged out')
+    assert.equal((await calls()).length, 1, family + ': only the unchanged ask was sent')
+  }
 })
 
 test('tools are off or denied for each client', async t => {
