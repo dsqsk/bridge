@@ -107,7 +107,12 @@ function exec() {
     emit({ type: 'thread.started', thread_id: 't-1' })
     emit({ type: 'turn.started' })
     emit({ type: 'item.completed', item: { id: 'i0', type: 'reasoning', text: 'looking' } })
-    emit({ type: 'item.completed', item: { id: 'i1', type: 'command_execution', command: 'cat a.ts', status: 'completed' } })
+    // Reads every staged file, as a real review does, unless the scenario says what was read.
+    const read = scenario.read ?? files
+    if (read.length) {
+      emit({ type: 'item.completed', item: { id: 'i1', type: 'command_execution', command: "/bin/zsh -lc 'cat " + read.join(' ') + "'",
+        exit_code: 0, status: 'completed', aggregated_output: read.map(file => fs.readFileSync(path.join(process.cwd(), file), 'utf8')).join('') } })
+    }
     for (const item of extra) emit({ type: 'item.started', item })
     emit({ type: 'item.completed', item: { id: 'i2', type: 'agent_message', text } })
     emit({ type: 'turn.completed', usage: { input_tokens: 1, cached_input_tokens: 0, output_tokens: 1, reasoning_output_tokens: 0 } })
