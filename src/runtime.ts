@@ -655,8 +655,7 @@ export class Runtime {
       // Reload from disk: the stored manifest must still be the one that was reviewed.
       const after = await this.#verify(ticket.artifact.snapshot)
       if (!after.ok) return this.#stop(assignment, 'snapshot changed during review: ' + describe(after))
-      const missing = unreferenced(report.result.evidence, start)
-      if (missing) return this.#stop(assignment, 'evidence not in snapshot: ' + missing)
+      if (unreferenced(report.result.evidence, start)) return this.#stop(assignment, NOT_IN_SNAPSHOT)
     }
 
     this.#open()
@@ -680,8 +679,7 @@ export class Runtime {
     const { manifest } = await createManifest({ root: this.#workspace, allow: this.#allow, baseline })
     if (unchanged(baseline, manifest)) throw new Error('submitted without changes')
     await this.#refuseRepeat(ticket, manifest)
-    const missing = unreferenced(result.artifact.evidence, manifest)
-    if (missing) throw new Error('evidence not in snapshot: ' + missing)
+    if (unreferenced(result.artifact.evidence, manifest)) throw new Error(NOT_IN_SNAPSHOT)
     await this.#save(manifest)
     return Object.freeze({
       assignmentId: report.assignmentId,
@@ -1149,7 +1147,7 @@ function describe(verification: Verification) {
 // As for tickets: whoever submits or judges names at least one file of the snapshot and nothing else.
 function requireEvidence(evidence: readonly string[], manifest: Manifest): void {
   if (evidence.length === 0 || evidence.some(item => !item.trim())) throw new Error('Evidence required')
-  if (unreferenced(evidence, manifest) !== undefined) throw new Error('evidence not in snapshot')
+  if (unreferenced(evidence, manifest)) throw new Error(NOT_IN_SNAPSHOT)
 }
 
 // Two registrations of one executor would let it review its own work. Catches the same
@@ -1159,10 +1157,13 @@ function sameInstance(a: { readonly run: unknown }, b: { readonly run: unknown }
   return Object.hasOwn(a, 'run') && Object.hasOwn(b, 'run') && a.run === b.run
 }
 
-// First evidence entry that does not point at a file of the manifest, if any.
-function unreferenced(evidence: readonly string[], manifest: Manifest): string | undefined {
+// Never followed by the evidence itself, which may hold paths or parts of a prompt.
+const NOT_IN_SNAPSHOT = 'evidence not in snapshot'
+
+// Whether some evidence entry does not point at a file of the manifest.
+function unreferenced(evidence: readonly string[], manifest: Manifest): boolean {
   const files = new Set(manifest.files.map(file => file.path))
-  return evidence.find(item => {
+  return evidence.some(item => {
     const path = (item.trim().split(/\s+/)[0] ?? '').split('#')[0]!.replace(/^\.\//, '')
     return !files.has(path)
   })

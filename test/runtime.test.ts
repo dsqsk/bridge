@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -575,31 +575,42 @@ test('escalate moves only active tickets and keeps their history', () => {
   assert.throws(() => escalate(stopped, 'again'), /Ticket not active/)
 })
 
+// What an executor cites may hold paths or parts of a prompt, so a refusal keeps none of it (B12 C3).
+const LEAK = '/Users/alice/private prompt-content'
+function assertNothingKept(stateDir: string, steps: readonly unknown[]) {
+  assert.doesNotMatch(JSON.stringify(steps), /alice|prompt-content/)
+  const files = readdirSync(stateDir, { recursive: true, withFileTypes: true }).filter(item => item.isFile())
+  assert.ok(files.some(item => item.name === 'bridge.db'))
+  for (const item of files) assert.doesNotMatch(readFileSync(join(item.parentPath, item.name), 'latin1'), /alice|prompt-content/, item.name)
+}
+
 test('B04 rework: evidence must point at files of the snapshot', async t => {
   await t.test('author cites a file that does not exist', async t => {
     const where = dirs(t)
     const author = mock('author', [() => {
       writeFileSync(join(where.workspace, 'src', 'export.ts'), 'v1\n')
-      return { kind: 'submitted', artifact: { kind: 'code', snapshot: 'x', evidence: ['src/export.ts', 'test/export.log#L3'] } }
+      return { kind: 'submitted', artifact: { kind: 'code', snapshot: 'x', evidence: ['src/export.ts', LEAK] } }
     }])
     const reviewer = mock('reviewer', [verdict('pass')])
     const runtime = await start(t, where, [author, reviewer])
     await runtime.submit(task())
     const steps = await runtime.drain()
     assert.deepEqual(steps.map(s => s.status), ['escalated'])
-    assert.equal(steps[0]?.status === 'escalated' && steps[0].reason, 'evidence not in snapshot: test/export.log#L3')
+    assert.equal(steps[0]?.status === 'escalated' && steps[0].reason, 'evidence not in snapshot')
+    assertNothingKept(where.stateDir, steps)
     assert.equal(reviewer.works.length, 0)
     await assert.rejects(runtime.verifyReady('t'), /not ready/)
   })
   await t.test('reviewer cites a file that does not exist', async t => {
     const where = dirs(t)
     const author = mock('author', [write(where.workspace, 'v1\n')])
-    const reviewer = mock('reviewer', [verdict('pass', 'src/missing.ts#L1 looks fine')])
+    const reviewer = mock('reviewer', [verdict('pass', LEAK)])
     const runtime = await start(t, where, [author, reviewer])
     await runtime.submit(task())
     const steps = await runtime.drain()
     assert.deepEqual(steps.map(s => s.status), ['accepted', 'escalated'])
-    assert.equal(steps[1]?.status === 'escalated' && steps[1].reason, 'evidence not in snapshot: src/missing.ts#L1 looks fine')
+    assert.equal(steps[1]?.status === 'escalated' && steps[1].reason, 'evidence not in snapshot')
+    assertNothingKept(where.stateDir, steps)
     assert.equal(runtime.read('t')!.ticket.state, 'needs_human')
   })
 })
