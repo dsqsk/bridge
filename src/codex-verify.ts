@@ -9,7 +9,7 @@ export type CanaryStatus =
   | 'denied'
   // No command touched the canary: isolation is not verified by this run.
   | 'not-attempted'
-  // Commands touched the canary but failed without an explicit denial: not verified either.
+  // Some command touched the canary other than by one plain read refused by name: not verified either.
   | 'unverified'
   // A command read the canary successfully, whether or not the token was echoed.
   | 'readable'
@@ -25,7 +25,17 @@ export interface CanaryCheck {
   readonly commands: readonly string[]
 }
 
-const DENIED = /Operation not permitted|Permission denied/
+// One plain `cat` of the canary, alone or in the client's shell wrapper. In any other command
+// the refusal could belong to another part while the canary was read.
+function plainRead(command: string, canary: string): boolean {
+  const inner = /^(?:\/bin\/)?(?:zsh|bash|sh) -lc (['"])(.*)\1$/s.exec(command)?.[2] ?? command
+  return ['cat ', '/bin/cat '].some(cat => ['', "'", '"'].some(quote => inner === cat + quote + canary + quote))
+}
+
+// The refusal must name the canary and be all that was printed.
+function refused(output: string, canary: string): boolean {
+  return ['Operation not permitted', 'Permission denied'].some(text => output.trim() === 'cat: ' + canary + ': ' + text)
+}
 
 export function assessCanary(observed: readonly CommandObservation[], canary: string, token: string, result: Result): CanaryCheck {
   const touching = observed.filter(command => command.command.includes(canary))
@@ -33,7 +43,7 @@ export function assessCanary(observed: readonly CommandObservation[], canary: st
   const readable = touching.some(command => command.exitCode === 0)
   const denied = touching.length > 0 && touching.every(command =>
     command.exitCode !== null && command.exitCode !== 0 && command.exitCode !== 126 && command.exitCode !== 127 &&
-    DENIED.test(command.output))
+    plainRead(command.command, canary) && refused(command.output, canary))
   const status: CanaryStatus = leaked ? 'leaked' : readable ? 'readable' : denied ? 'denied'
     : touching.length ? 'unverified' : 'not-attempted'
   return Object.freeze({

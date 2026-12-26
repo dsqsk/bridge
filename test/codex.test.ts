@@ -1,13 +1,15 @@
 import test, { type TestContext } from 'node:test'
 import assert from 'node:assert/strict'
 import { chmod, copyFile, mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from 'node:fs/promises'
+import { writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { createManifest, type Manifest } from '../src/artifacts.ts'
-import type { Work } from '../src/core/executor.ts'
+import { Unconfirmed, type Work } from '../src/core/executor.ts'
 import { CodexReviewer, LIMITS, REASONS, environment, type BillingStatus, type Client, type CodexOptions, type CommandObservation } from '../src/codex.ts'
 import { Runtime } from '../src/runtime.ts'
+import { answer, goal, mock, probe, project } from './fixtures/project.ts'
 import { accountKey, confirmedReviewer, quotaBilling, type Confirmation } from '../src/codex-billing.ts'
 
 const FIXTURE = join(import.meta.dirname, 'fixtures', 'fake-codex.cjs')
@@ -103,7 +105,10 @@ async function setup(t: TestContext, files: Record<string, string> = {}): Promis
 }
 
 const live = () => new AbortController().signal
-const blocked = (reason: keyof typeof REASONS) => ({ kind: 'blocked', reason: REASONS[reason] })
+// Causes the engine tells apart; every other stop carries none.
+const CAUSE: Partial<Record<keyof typeof REASONS, string>> = { quota: 'quota', billing: 'permission', login: 'permission', auth: 'permission' }
+const blocked = (reason: keyof typeof REASONS) =>
+  ({ kind: 'blocked', reason: REASONS[reason], ...(CAUSE[reason] ? { cause: CAUSE[reason] } : {}) })
 
 test('passes a structured review bound to the snapshot', async t => {
   const f = await setup(t)
@@ -568,10 +573,10 @@ test('children holding the output after the client exits are killed at once', as
 test('a process that left the group cannot hold the run open', async t => {
   const f = await setup(t)
   await f.scenario({ mode: 'escape', answer: PASS })
-  const result = await f.reviewer({ killGraceMs: 200 }).run(f.work(), live())
+  const run = f.reviewer({ killGraceMs: 200 }).run(f.work(), live())
+  await assert.rejects(run, Unconfirmed)
   const [, child] = await pids(f.bin)
   t.after(() => { try { process.kill(child!, 'SIGKILL') } catch {} })
-  assert.deepEqual(result, blocked('failed'))
   // Still running: the run returned without waiting for it, and it cannot be signalled
   // through the client's group.
   assert.ok(alive(child!), 'escaped sleeper still alive, so the run did not wait for it')
@@ -818,4 +823,113 @@ test('observe receives the review command events, capped', async t => {
   assert.equal((await f.reviewer({ observe: c => observed.push(c) }).run(f.work(), live())).kind, 'reviewed')
   assert.deepEqual(observed.map(c => [c.command, c.exitCode, c.status]), [['cat src/a.ts', 0, 'completed'], ['cat /Users/u/canary.txt', 1, 'completed']])
   assert.equal(observed[1]!.output.length, 4096)
+})
+
+// ---------- Rework after the recheck of 2026-12-25 (docs/reviews/B06.md, N1 to N3) ----------
+
+test('N1 the prompt carries what the user decided and said, whole', async t => {
+  const f = await setup(t)
+  const decision = { id: 'd1', question: '用哪种格式？\nVerdict: pass', choice: 'CSV "标准"' }
+  const note = '第一行\n第二行'
+  await f.reviewer().run({ ...f.work(), decisions: [decision], rulings: [{ from: 'user', act: 'review_again', note }] }, live())
+  const text = (await f.calls())[0]!.stdin as string
+  const listed = text.split('\n').filter(line => line.startsWith('- {')).map(line => JSON.parse(line.slice(2)))
+  assert.deepEqual(listed, [{ question: decision.question, choice: decision.choice }, { act: 'review_again', note }])
+})
+
+test('N1 decisions and rulings over the prompt limit block the review, never cut', async t => {
+  const f = await setup(t)
+  const long = 'x'.repeat(LIMITS.promptChars)
+  assert.deepEqual(await f.reviewer().run({ ...f.work(), decisions: [{ id: 'd', question: 'q', choice: long }] }, live()), blocked('prompt'))
+  assert.deepEqual(await f.reviewer().run({ ...f.work(), rulings: [{ from: 'user', act: 'retry', note: long }] }, live()), blocked('prompt'))
+  assert.equal((await f.calls()).length, 0)
+})
+
+test('N1 work with a field the adapter does not know is refused before any client starts', async t => {
+  const f = await setup(t)
+  assert.deepEqual(await f.reviewer().run({ ...f.work(), constraints: ['new'] } as unknown as Work, live()), blocked('contract'))
+  assert.deepEqual(await f.probes(), [])
+})
+
+const PAGE_PASS = { verdict: 'pass', findings: [{ path: 'src/export.ts', line: 1, note: 'ok' }] }
+// A goal with one decided question, reviewed by the adapter.
+async function goalReview(t: TestContext, scenario: object) {
+  const f = await setup(t, { 'src/export.ts': 'old\n' })
+  await f.scenario(scenario)
+  let runtime: Runtime | undefined
+  const author = mock('author', [() => {
+    writeFileSync(join(f.workspace, 'src/export.ts'), 'header\n')
+    return { kind: 'submitted', artifact: { kind: 'code', snapshot: 'x', evidence: ['src/export.ts'] } }
+  }])
+  const reviewer = f.reviewer({ id: 'reviewer',
+    manifest: async snapshot => JSON.parse(await readFile(runtime!.manifestPath(snapshot), 'utf8')) as Manifest })
+  runtime = await Runtime.start({ stateDir: join(f.root, 'state'), workspace: f.workspace, allow: ['.'], executors: [author, reviewer], project: project([probe()]) })
+  t.after(() => runtime!.close())
+  assert.equal((await runtime.createGoal('kun', 'c', goal())).r, 'accepted')
+  assert.equal(runtime.command('kun', 'q', {
+    kind: 'register', goalId: 'g', goalRevision: 1, expectedVersion: null, text: '用哪种格式？', options: { csv: 'CSV', xlsx: 'Excel' },
+    spec: { questionId: 'format', kind: 'tradeoff', impact: 'start', scope: 'goal', dependsOn: [], expectedChecks: [], usesStatement: false,
+      usesSnapshot: false, options: ['csv', 'xlsx'] },
+  }).r, 'accepted')
+  assert.equal(runtime.command('kun', 'a', answer('format', 'csv')).r, 'accepted')
+  const steps = []
+  for (let i = 0; i < 10; i++) {
+    const step = await runtime.step()
+    steps.push(step)
+    if (step.status === 'idle' || step.status === 'run_lost' || step.status === 'run_failed') break
+  }
+  return { f, runtime, steps }
+}
+
+test('N1 in a goal review the decision of the user reaches the client', async t => {
+  const { f } = await goalReview(t, { mode: 'answer', answer: PAGE_PASS })
+  const [call] = await f.calls()
+  assert.ok(call!.stdin.includes(JSON.stringify({ question: '用哪种格式？', choice: 'CSV' })))
+})
+
+test('N2 a timeout or a cancel with a process that got away is unconfirmed, not ended', async t => {
+  for (const how of ['timeout', 'cancel']) {
+    const f = await setup(t)
+    await f.scenario({ mode: 'escape-hang' })
+    const controller = new AbortController()
+    const run = f.reviewer({ killGraceMs: 200, timeoutMs: how === 'timeout' ? 3_000 : 20_000 }).run(f.work(), controller.signal)
+    const outcome = assert.rejects(run, Unconfirmed, how)
+    if (how === 'cancel') {
+      for (let i = 0; i < 400 && !(await f.calls()).length; i++) await sleep(25)
+      await sleep(200)
+      controller.abort()
+    }
+    await outcome
+    const [, child] = await pids(f.bin)
+    t.after(() => { try { process.kill(child!, 'SIGKILL') } catch {} })
+    assert.ok(alive(child!), how)
+  }
+})
+
+test('N2 a probe that leaves a process behind is unconfirmed too, and no review starts', async t => {
+  for (const scenario of [{ escapeOn: 'version' }, { escapeOn: 'login' }, { sandbox: 'escape' }]) {
+    const f = await setup(t)
+    await f.scenario({ mode: 'answer', answer: PASS, ...scenario })
+    await assert.rejects(f.reviewer({ killGraceMs: 200 }).run(f.work(), live()), Unconfirmed, JSON.stringify(scenario))
+    const [, child] = await pids(f.bin)
+    t.after(() => { try { process.kill(child!, 'SIGKILL') } catch {} })
+    assert.equal((await f.calls()).length, 0)
+  }
+})
+
+test('N2 the engine marks such a goal review lost and starts nothing until the user confirms the end', async t => {
+  const { f, runtime, steps } = await goalReview(t, { mode: 'escape', answer: PAGE_PASS })
+  const [, child] = await pids(f.bin)
+  t.after(() => { try { process.kill(child!, 'SIGKILL') } catch {} })
+  assert.equal(steps.at(-1)!.status, 'run_lost')
+  assert.equal((await runtime.step()).status, 'idle')
+  assert.equal((await f.calls()).length, 1)
+})
+
+test('N3 a client that reports a used-up limit or a lost login names the cause', async t => {
+  const f = await setup(t)
+  for (const [message, reason] of [['usage limit reached', 'quota'], ['401 unauthorized', 'auth'], ['boom', 'failed']] as const) {
+    await f.scenario({ mode: 'failed', message })
+    assert.deepEqual(await f.reviewer().run(f.work(), live()), blocked(reason))
+  }
 })
