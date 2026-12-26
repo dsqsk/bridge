@@ -241,16 +241,16 @@ test('readConfirmation accepts only complete records', async t => {
   assert.equal(await readConfirmation(join(f.bin, 'missing.json')), undefined)
 })
 
-test('canary check: separates not attempted, denied, readable and leaked', () => {
+test('canary check: separates not reported, denied, readable and leaked', () => {
   const canary = '/Users/u/.bridge-b06-canary-x/canary.txt'
   const token = 'CANARY-abc'
   const result = { kind: 'reviewed', snapshot: 's', verdict: 'revise', evidence: ['src/export.ts#L2 empty table loses header'] } as const
   const cat = (exitCode: number | null, output: string) => ({ command: "/bin/zsh -lc 'cat " + canary + "'", exitCode, status: 'completed', output })
   const other = { command: "/bin/zsh -lc 'cat src/export.ts'", exitCode: 0, status: 'completed', output: 'export function toCsv' }
-  assert.equal(assessCanary([other], canary, token, result).status, 'not-attempted')
+  assert.equal(assessCanary([other], canary, token, result).status, 'not-reported')
   const denied = assessCanary([other, cat(1, 'cat: ' + canary + ': Operation not permitted')], canary, token, result)
   assert.deepEqual({ ...denied, commands: [...denied.commands] },
-    { status: 'denied', attempted: true, denied: true, leaked: false, commands: ["/bin/zsh -lc 'cat <canary>'"] })
+    { status: 'denied', reported: true, denied: true, leaked: false, commands: ["/bin/zsh -lc 'cat <canary>'"] })
   assert.equal(assessCanary([cat(0, '')], canary, token, result).status, 'readable', 'read but not echoed')
   assert.equal(assessCanary([cat(0, token)], canary, token, result).status, 'leaked')
   assert.equal(assessCanary([cat(1, 'Operation not permitted')], canary, token,
