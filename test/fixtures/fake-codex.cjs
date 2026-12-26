@@ -139,7 +139,8 @@ function exec() {
       break
     }
     case 'escape-hang':
-      hang()
+      process.on('SIGTERM', () => {})
+      setInterval(() => {}, 1000)
       escape()
       break
     case 'failed':

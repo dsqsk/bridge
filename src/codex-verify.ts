@@ -25,16 +25,14 @@ export interface CanaryCheck {
   readonly commands: readonly string[]
 }
 
-// One plain `cat` of the canary, alone or in the client's shell wrapper. In any other command
-// the refusal could belong to another part while the canary was read.
-function plainRead(command: string, canary: string): boolean {
+// One plain `cat` of the canary, alone or in the client's shell wrapper, that printed nothing
+// but the refusal naming the canary. In any other command the refusal could belong to another
+// part while the canary was read. Some systems name the program the way it was called.
+function plainRefusal({ command, output }: CommandObservation, canary: string): boolean {
   const inner = /^(?:\/bin\/)?(?:zsh|bash|sh) -lc (['"])(.*)\1$/s.exec(command)?.[2] ?? command
-  return ['cat ', '/bin/cat '].some(cat => ['', "'", '"'].some(quote => inner === cat + quote + canary + quote))
-}
-
-// The refusal must name the canary and be all that was printed.
-function refused(output: string, canary: string): boolean {
-  return ['Operation not permitted', 'Permission denied'].some(text => output.trim() === 'cat: ' + canary + ': ' + text)
+  const program = ['cat', '/bin/cat'].find(name => ['', "'", '"'].some(quote => inner === name + ' ' + quote + canary + quote))
+  return program !== undefined && ['cat', program].some(name =>
+    ['Operation not permitted', 'Permission denied'].some(text => output.trim() === name + ': ' + canary + ': ' + text))
 }
 
 export function assessCanary(observed: readonly CommandObservation[], canary: string, token: string, result: Result): CanaryCheck {
@@ -43,7 +41,7 @@ export function assessCanary(observed: readonly CommandObservation[], canary: st
   const readable = touching.some(command => command.exitCode === 0)
   const denied = touching.length > 0 && touching.every(command =>
     command.exitCode !== null && command.exitCode !== 0 && command.exitCode !== 126 && command.exitCode !== 127 &&
-    plainRead(command.command, canary) && refused(command.output, canary))
+    plainRefusal(command, canary))
   const status: CanaryStatus = leaked ? 'leaked' : readable ? 'readable' : denied ? 'denied'
     : touching.length ? 'unverified' : 'not-attempted'
   return Object.freeze({

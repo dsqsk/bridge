@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import { chmod, copyFile, mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from 'node:fs/promises'
 import { writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
+import { DatabaseSync } from 'node:sqlite'
 import { dirname, join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { createManifest, type Manifest } from '../src/artifacts.ts'
@@ -848,12 +849,18 @@ test('N1 decisions and rulings over the prompt limit block the review, never cut
 test('N1 work with a field the adapter does not know is refused before any client starts', async t => {
   const f = await setup(t)
   assert.deepEqual(await f.reviewer().run({ ...f.work(), constraints: ['new'] } as unknown as Work, live()), blocked('contract'))
+  // The same inside its parts.
+  const parts = [{ decisions: [{ id: 'd', question: 'q', choice: 'c', reason: 'r' }] }, { rulings: [{ from: 'user', act: 'retry', until: 'x' }] },
+    { rulings: [{ from: 'other', act: 'retry' }] }, { artifact: { kind: 'code', snapshot: f.manifest.id, evidence: [], scope: 'x' } }]
+  for (const part of parts) {
+    assert.deepEqual(await f.reviewer().run({ ...f.work(), ...part } as unknown as Work, live()), blocked('contract'), JSON.stringify(part))
+  }
   assert.deepEqual(await f.probes(), [])
 })
 
 const PAGE_PASS = { verdict: 'pass', findings: [{ path: 'src/export.ts', line: 1, note: 'ok' }] }
 // A goal with one decided question, reviewed by the adapter.
-async function goalReview(t: TestContext, scenario: object) {
+async function goalReview(t: TestContext, scenario: object, during?: (runtime: Runtime) => void) {
   const f = await setup(t, { 'src/export.ts': 'old\n' })
   await f.scenario(scenario)
   let runtime: Runtime | undefined
@@ -874,7 +881,14 @@ async function goalReview(t: TestContext, scenario: object) {
   assert.equal(runtime.command('kun', 'a', answer('format', 'csv')).r, 'accepted')
   const steps = []
   for (let i = 0; i < 10; i++) {
-    const step = await runtime.step()
+    const running = runtime.step()
+    if (during) {
+      let over = false
+      void running.finally(() => { over = true }).catch(() => {})
+      while (!over && !await readFile(join(f.bin, 'pids.json'), 'utf8').catch(() => '')) await sleep(25)
+      if (!over) during(runtime)
+    }
+    const step = await running
     steps.push(step)
     if (step.status === 'idle' || step.status === 'run_lost' || step.status === 'run_failed') break
   }
@@ -882,7 +896,8 @@ async function goalReview(t: TestContext, scenario: object) {
 }
 
 test('N1 in a goal review the decision of the user reaches the client', async t => {
-  const { f } = await goalReview(t, { mode: 'answer', answer: PAGE_PASS })
+  const { f, steps } = await goalReview(t, { mode: 'answer', answer: PAGE_PASS })
+  assert.deepEqual(steps.map(step => step.status), ['run_reported', 'run_reported', 'run_reported', 'idle'])
   const [call] = await f.calls()
   assert.ok(call!.stdin.includes(JSON.stringify({ question: '用哪种格式？', choice: 'CSV' })))
 })
@@ -931,5 +946,46 @@ test('N3 a client that reports a used-up limit or a lost login names the cause',
   for (const [message, reason] of [['usage limit reached', 'quota'], ['401 unauthorized', 'auth'], ['boom', 'failed']] as const) {
     await f.scenario({ mode: 'failed', message })
     assert.deepEqual(await f.reviewer().run(f.work(), live()), blocked(reason))
+  }
+})
+
+// ---------- After the review by Gemini ----------
+
+test('N2 a billing query that leaves a process behind is unconfirmed, also when cancelled', async t => {
+  for (const how of ['alone', 'cancel']) {
+    const f = await setup(t)
+    await f.scenario({ mode: 'answer', answer: PASS, appServer: 'escape', limits: { accountId: 'acct-A' } })
+    const billing = quotaBilling({ now: () => NOW, confirmation: async () =>
+      ({ version: '0.163.0', account: accountKey('acct-A'), autoTopUpOff: true, confirmedAt: '2026-12-14T08:00:00Z' }) })
+    const controller = new AbortController()
+    const outcome = assert.rejects(f.reviewer({ billing }).run(f.work(), controller.signal), Unconfirmed, how)
+    if (how === 'cancel') {
+      await pids(f.bin)
+      controller.abort()
+    }
+    await outcome
+    const [, child] = await pids(f.bin)
+    t.after(() => { try { process.kill(child!, 'SIGKILL') } catch {} })
+    assert.equal((await f.calls()).length, 0)
+  }
+})
+
+test('N2 a goal cancelled while such a review runs still leaves the run lost', async t => {
+  const { f, steps } = await goalReview(t, { mode: 'escape-hang' }, runtime => {
+    assert.equal(runtime.command('kun', 'x', { kind: 'cancel', goalId: 'g', reason: '不需要了' }).r, 'accepted')
+  })
+  const [, child] = await pids(f.bin)
+  t.after(() => { try { process.kill(child!, 'SIGKILL') } catch {} })
+  assert.equal(steps.at(-1)!.status, 'run_lost')
+})
+
+test('N3 the cause of a stop reaches the ledger', async t => {
+  const { f, steps } = await goalReview(t, { mode: 'failed', message: 'usage limit reached' })
+  assert.equal(steps.at(-1)!.status, 'run_failed')
+  const db = new DatabaseSync(join(f.root, 'state', 'bridge.db'), { readOnly: true })
+  try {
+    assert.match(JSON.stringify(db.prepare('SELECT * FROM runs').all()) + JSON.stringify(db.prepare('SELECT * FROM events').all()), /cause[^a-z]+quota/)
+  } finally {
+    db.close()
   }
 })

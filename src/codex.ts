@@ -158,7 +158,14 @@ const CAUSES: Partial<Record<keyof typeof REASONS, Cause>> = {
 
 // Everything a review request may carry. The prompt passes on all of it that binds a reviewer;
 // a field added to the contract later stops the review until it is handled here.
-const WORK_FIELDS = new Set(['assignmentId', 'role', 'goal', 'criteria', 'workspace', 'decisions', 'rulings', 'artifact'])
+const WORK_FIELDS = ['assignmentId', 'role', 'goal', 'criteria', 'workspace', 'decisions', 'rulings', 'artifact']
+
+function known(work: Work & { readonly role: 'reviewer' }): boolean {
+  const only = (value: object, names: readonly string[]) => Object.keys(value).every(name => names.includes(name))
+  return only(work, WORK_FIELDS) && only(work.artifact, ['kind', 'snapshot', 'evidence']) &&
+    (work.decisions ?? []).every(item => only(item, ['id', 'question', 'choice'])) &&
+    (work.rulings ?? []).every(item => only(item, ['from', 'act', 'note']) && item.from === 'user')
+}
 
 export class CodexReviewer implements Executor {
   readonly id: string
@@ -179,7 +186,7 @@ export class CodexReviewer implements Executor {
   async run(work: Work, signal: AbortSignal): Promise<Result> {
     signal.throwIfAborted()
     if (work.role !== 'reviewer' || work.artifact.kind !== 'code') return blocked('role')
-    if (Object.keys(work).some(name => !WORK_FIELDS.has(name))) return blocked('contract')
+    if (!known(work)) return blocked('contract')
     const options = this.#options
     const env = environment(options.env ?? process.env)
     const limits = { timeoutMs: options.timeoutMs ?? 15 * 60_000, killGraceMs: options.killGraceMs ?? 5_000 }
@@ -314,7 +321,8 @@ async function billingCheck(options: CodexOptions, client: Client, signal: Abort
   let status: BillingStatus
   try {
     status = await options.billing(client, signal)
-  } catch {
+  } catch (error) {
+    if (error instanceof Unconfirmed) throw error
     return 'billing'
   }
   if (status?.kind === 'exhausted') return 'quota'

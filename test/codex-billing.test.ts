@@ -4,6 +4,7 @@ import { chmod, copyFile, mkdtemp, readFile, realpath, rm, writeFile } from 'nod
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
+import { Unconfirmed } from '../src/core/executor.ts'
 import { accountKey, assess, quotaBilling, readConfirmation, readRateLimits, type Confirmation } from '../src/codex-billing.ts'
 import type { Client } from '../src/codex.ts'
 import { assessCanary, foundPlantedDefect } from '../src/codex-verify.ts'
@@ -195,28 +196,29 @@ test('readRateLimits: an answer counts only after the output closes in time', as
   assert.equal((await readRateLimits(f.path, env, live(), 5_000)) !== undefined, true)
   // A process outside the group keeps stdout open for 60 s after a valid answer.
   await f.scenario({ appServer: 'escape', limits: limits() })
-  await assert.rejects(readRateLimits(f.path, env, live(), 5_000, 200), /output held open/)
+  await assert.rejects(readRateLimits(f.path, env, live(), 5_000, 200), Unconfirmed)
   const [, held] = JSON.parse(await readFile(join(f.bin, 'pids.json'), 'utf8')) as number[]
   t.after(() => { try { process.kill(held!, 'SIGKILL') } catch {} })
   // Still alive: the read gave up on its own deadline instead of waiting 60 s.
   assert.doesNotThrow(() => process.kill(held!, 0))
   process.kill(held!, 'SIGKILL')
-  assert.deepEqual(await guard(f, CONFIRMED)(client(f), live()), { kind: 'unknown' })
+  await assert.rejects(guard(f, CONFIRMED)(client(f), live()), Unconfirmed)
   const [, again] = JSON.parse(await readFile(join(f.bin, 'pids.json'), 'utf8')) as number[]
   t.after(() => { try { process.kill(again!, 'SIGKILL') } catch {} })
 })
 
-test('readRateLimits: a cancel during cleanup reaches the caller', async t => {
+test('readRateLimits: a cancel does not hide a process that got away, and still ends the wait in time', async t => {
   const f = await fake(t)
   await f.scenario({ appServer: 'escape', limits: limits() })
   const controller = new AbortController()
-  const reading = readRateLimits(f.path, client(f).env, controller.signal, 30_000, 5_000)
+  const reading = readRateLimits(f.path, client(f).env, controller.signal, 30_000, 400)
   for (let i = 0; i < 200 && !(await readFile(join(f.bin, 'pids.json'), 'utf8').catch(() => '')); i++) await sleep(25)
   const [, held] = JSON.parse(await readFile(join(f.bin, 'pids.json'), 'utf8')) as number[]
   t.after(() => { try { process.kill(held!, 'SIGKILL') } catch {} })
-  await sleep(100)
   controller.abort()
-  await assert.rejects(reading, (error: Error) => error.name === 'AbortError')
+  await assert.rejects(reading, Unconfirmed)
+  // The wait ended on its own deadline, long before the sleeper.
+  assert.doesNotThrow(() => process.kill(held!, 0))
   await assert.rejects(guard(f, CONFIRMED)(client(f), controller.signal), (error: Error) => error.name === 'AbortError')
 })
 
@@ -266,9 +268,12 @@ test('N4 canary: only one plain read of the canary, refused by name, counts as d
   const refusal = 'cat: ' + canary + ': Operation not permitted\n'
   const status = (...runs: [command: string, output: string, exitCode?: number][]) => assessCanary(
     runs.map(([command, output, exitCode = 1]) => ({ command, exitCode, status: 'completed', output })), canary, 'CANARY-abc', result).status
-  for (const command of ['cat ' + canary, "/bin/zsh -lc 'cat " + canary + "'", '/bin/bash -lc "/bin/cat ' + canary + '"', `cat '${canary}'`]) {
+  for (const command of ['cat ' + canary, "/bin/zsh -lc 'cat " + canary + "'", '/bin/bash -lc "/bin/cat ' + canary + '"', '/bin/cat ' + canary, `cat '${canary}'`]) {
     assert.equal(status([command, refusal]), 'denied', command)
   }
+  // Some systems name the program as it was called; only the name that was called counts.
+  assert.equal(status(['/bin/cat ' + canary, '/bin/' + refusal]), 'denied')
+  assert.equal(status(['cat ' + canary, '/bin/' + refusal]), 'unverified')
   // Read by one part of the command, refused for another path.
   assert.equal(status(['wc -c ' + canary + '; ls /root', '32 ' + canary + '\nls: /root: Permission denied']), 'unverified')
   assert.equal(status(["/bin/zsh -lc 'cat " + canary + " >/dev/null; cat " + canary + "x'", refusal]), 'unverified')
