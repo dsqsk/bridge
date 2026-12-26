@@ -136,10 +136,12 @@ test('runs under a per-dispatch permission profile, ephemeral, without user conf
   assert.ok(name, 'profile selected')
   const definition = args.find(arg => arg.startsWith('permissions.' + name + '='))
   assert.ok(definition, 'profile defined')
-  for (const entry of ['":root"="deny"', '":minimal"="read"', '":tmpdir"="deny"', '":slash_tmp"="deny"',
+  for (const entry of ['":root"="deny"', '":minimal"="read"', '":slash_tmp"="deny"',
     '":workspace_roots"={"."="read"}', 'network={enabled=false}']) {
     assert.ok(definition!.includes(entry), entry)
   }
+  // Covered by :root. Named on its own, Codex tells the model not to read there, and the copy lies there.
+  assert.ok(!definition!.includes(':tmpdir'))
   for (const override of ['approval_policy="never"', 'web_search="disabled"', 'mcp_servers={}', 'project_doc_max_bytes=0',
     'features.apps=false', 'features.plugins=false', 'features.remote_plugin=false']) {
     assert.ok(args.some((arg, i) => arg === override && args[i - 1] === '-c'), override)
@@ -473,8 +475,9 @@ test('event stream must be complete and in order', async t => {
   const done = { type: 'turn.completed', usage: {} }
   const broken = { type: 'item.completed', item: { id: 'm2', type: 'agent_message' } }
   const corrupt = { type: 'item.completed', item: { id: 'm2', type: 'agent_message', text: '{"verdict":"pass",' } }
+  const read = { type: 'item.completed', item: { id: 'c', type: 'command_execution', command: 'cat src/a.ts', exit_code: 0, status: 'completed', aggregated_output: 'export const rows = []\n' } }
   // The complete stream is accepted.
-  await f.scenario({ mode: 'events', events: [thread, turn, answer, done] })
+  await f.scenario({ mode: 'events', events: [thread, turn, read, answer, done] })
   assert.equal((await f.reviewer().run(f.work(), live())).kind, 'reviewed')
   const streams: Record<string, object[]> = {
     'no turn.completed': [thread, turn, answer],
@@ -682,10 +685,11 @@ test('an answer that started but never completed blocks the review', async t => 
     ({ type: 'item.completed', item: { id, type: 'agent_message', text: JSON.stringify({ ...PASS, verdict }) } })
   const start = (id: string, type = 'agent_message') => ({ type: 'item.started', item: { id, type } })
   const update = (id: string) => ({ type: 'item.updated', item: { id, type: 'agent_message', text: '{"verd' } })
+  const read = { type: 'item.completed', item: { id: 'c0', type: 'command_execution', status: 'completed', exit_code: 0, aggregated_output: 'export const rows = []\n' } }
   const accepted: Record<string, object[]> = {
-    'started then completed': [thread, turn, start('m1'), update('m1'), message('m1'), done],
-    'two answers, both complete': [thread, turn, message('m1', 'revise'), start('m2'), message('m2'), done],
-    'command started and completed': [thread, turn, start('c1', 'command_execution'),
+    'started then completed': [thread, turn, read, start('m1'), update('m1'), message('m1'), done],
+    'two answers, both complete': [thread, turn, read, message('m1', 'revise'), start('m2'), message('m2'), done],
+    'command started and completed': [thread, turn, read, start('c1', 'command_execution'),
       { type: 'item.completed', item: { id: 'c1', type: 'command_execution', status: 'completed' } }, message('m1'), done],
   }
   for (const [name, events] of Object.entries(accepted)) {
@@ -818,7 +822,7 @@ test('observe receives the review command events, capped', async t => {
     ({ type: 'item.completed', item: { id, type: 'command_execution', command: cmd, exit_code, status: 'completed', aggregated_output } })
   const answer = { type: 'item.completed', item: { id: 'm', type: 'agent_message', text: JSON.stringify(PASS) } }
   await f.scenario({ mode: 'events', events: [thread, turn,
-    command('c1', 'cat src/a.ts', 0, 'export const header = true'),
+    command('c1', 'cat src/a.ts', 0, 'export const header = true\nexport const rows = []\n'),
     command('c2', 'cat /Users/u/canary.txt', 1, 'cat: /Users/u/canary.txt: Operation not permitted' + 'x'.repeat(5000)),
     answer, { type: 'turn.completed', usage: {} }] })
   assert.equal((await f.reviewer({ observe: c => observed.push(c) }).run(f.work(), live())).kind, 'reviewed')
@@ -988,4 +992,68 @@ test('N3 the cause of a stop reaches the ledger', async t => {
   } finally {
     db.close()
   }
+})
+
+// ---------- After the real runs of 2026-12-26 (docs/reviews/B06.md, L1 and L2) ----------
+
+test('L1 no private copy under /tmp, which the client tells the model not to read', async t => {
+  const f = await setup(t)
+  const scratch = await mkdtemp('/tmp/bridge-b06-scratch-')
+  t.after(() => rm(scratch, { recursive: true, force: true }))
+  assert.deepEqual(await f.reviewer({ scratch }).run(f.work(), live()), blocked('scratch'))
+  // Also through a link that lies elsewhere.
+  await symlink(scratch, join(f.root, 'link'))
+  assert.deepEqual(await f.reviewer({ scratch: join(f.root, 'link') }).run(f.work(), live()), blocked('scratch'))
+  assert.equal((await f.calls()).length, 0)
+  assert.deepEqual(await readdir(scratch), [])
+})
+
+test('L2 no verdict counts when the client ran no command, whatever the answer claims', async t => {
+  const f = await setup(t)
+  for (const verdict of ['pass', 'revise', 'dispute']) {
+    const note = 'cat src/a.ts printed: export const rows = []'
+    await f.scenario({ mode: 'answer', read: [], answer: { verdict, findings: [{ path: 'src/a.ts', line: 2, note }] } })
+    assert.deepEqual(await f.reviewer().run(f.work(), live()), blocked('unread'), verdict)
+  }
+})
+
+test('L2 every cited line must have been shown by a command', async t => {
+  const f = await setup(t, { 'b.ts': 'function second() {\n\n  return 2\n}\n', 'blank.txt': '\n\n' })
+  const thread = { type: 'thread.started', thread_id: 't' }
+  const turn = { type: 'turn.started' }
+  const run = async (outputs: readonly (readonly [number, string])[], cited: readonly (readonly [string, number])[]) => {
+    const commands = outputs.map(([exit_code, aggregated_output], i) => ({ type: 'item.completed',
+      item: { id: 'c' + i, type: 'command_execution', command: "/bin/zsh -lc 'some command'", exit_code, status: exit_code ? 'failed' : 'completed', aggregated_output } }))
+    const text = JSON.stringify({ verdict: 'revise', findings: cited.map(([path, line]) => ({ path, line, note: 'x' })) })
+    await f.scenario({ mode: 'events', events: [thread, turn, ...commands, { type: 'item.completed', item: { id: 'm', type: 'agent_message', text } }, { type: 'turn.completed', usage: {} }] })
+    const result = await f.reviewer().run(f.work(), live())
+    return result.kind === 'blocked' ? result.reason : result.kind
+  }
+  const a = 'export const header = true\nexport const rows = []\n'
+  const b = 'function second() {\n\n  return 2\n}\n'
+  // Accepted: numbered lines, a part of the file, and content from a command that then failed elsewhere.
+  assert.equal(await run([[0, '     2\texport const rows = []\n']], [['src/a.ts', 2]]), 'reviewed')
+  assert.equal(await run([[1, a + 'cat: gone.ts: No such file or directory\n']], [['src/a.ts', 1]]), 'reviewed')
+  assert.equal(await run([[0, a], [0, b]], [['src/a.ts', 2], ['b.ts', 4], ['b.ts', 2]]), 'reviewed')
+  assert.equal(await run([[0, '\n\n']], [['blank.txt', 1]]), 'reviewed')
+  // Refused: a refusal, only the names, another file, another part, or one of two files.
+  assert.equal(await run([[1, 'cat: src/a.ts: Operation not permitted\n']], [['src/a.ts', 2]]), REASONS.unread)
+  assert.equal(await run([[0, 'README.md\nb.ts\nsrc/a.ts\n']], [['src/a.ts', 2]]), REASONS.unread)
+  assert.equal(await run([[0, b]], [['src/a.ts', 2]]), REASONS.unread)
+  assert.equal(await run([[0, 'export const header = true\n']], [['src/a.ts', 2]]), REASONS.unread)
+  assert.equal(await run([[0, a]], [['src/a.ts', 2], ['b.ts', 3]]), REASONS.unread)
+  // A bracket or a blank line is everywhere: something telling of the same file must be there too.
+  assert.equal(await run([[0, 'if (x) {\n}\n']], [['b.ts', 4]]), REASONS.unread)
+  assert.equal(await run([[0, a]], [['b.ts', 2]]), REASONS.unread)
+})
+
+test('L2 through the engine: a pass without reading never reaches ready', async t => {
+  const { steps } = await goalReview(t, { mode: 'answer', read: [], answer: PAGE_PASS })
+  assert.equal(steps.at(-1)!.status, 'run_failed')
+})
+
+test('L2 the prompt says that files must be read and output never invented', async t => {
+  const f = await setup(t)
+  await f.reviewer().run(f.work(), live())
+  assert.match((await f.calls())[0]!.stdin, /Cite only lines that one of your commands has shown/)
 })
