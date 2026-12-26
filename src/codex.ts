@@ -642,6 +642,8 @@ export function interpret(run: Run, lines: ReadonlyMap<string, readonly string[]
   // Completed commands in stream order, and how many of them had completed when the final
   // answer did.
   const commands: CommandObservation[] = []
+  // Commands whose item has no exit_code field at all: not reported as finished, so not evidence.
+  const unfinished = new Set<CommandObservation>()
   let answeredAfter = 0
   const open = new Map<string, string>()
   const done = new Set<string>()
@@ -671,6 +673,7 @@ export function interpret(run: Run, lines: ReadonlyMap<string, readonly string[]
       const command = commandOf(item as Record<string, unknown>)
       if (!command) return blocked('output')
       commands.push(command)
+      if (!('exit_code' in item)) unfinished.add(command)
     }
   }
   if (open.size) return blocked('output')
@@ -681,7 +684,7 @@ export function interpret(run: Run, lines: ReadonlyMap<string, readonly string[]
   if (message === undefined || message.length > LIMITS.messageChars) return blocked('output')
   // Only what was shown before the final answer can support it.
   const outputs = commands.slice(0, answeredAfter)
-    .filter(command => EVIDENCE_STATUS.has(command.status)).map(command => command.output)
+    .filter(command => EVIDENCE_STATUS.has(command.status) && !unfinished.has(command)).map(command => command.output)
   return review(message, lines, outputs, snapshot)
 }
 
@@ -695,7 +698,8 @@ function commandOf(item: Record<string, unknown>): CommandObservation | undefine
   const { command, aggregated_output: output, exit_code: code, status } = item
   if (typeof command !== 'string' || !command.trim() || typeof output !== 'string' ||
     typeof status !== 'string' || !COMMAND_STATUS.has(status)) return undefined
-  // Codex leaves the exit code empty for a command that never got one.
+  // Codex leaves the exit code null for a command that never got one. A missing field is
+  // well-formed but does not make the output evidence (see interpret).
   if (code !== undefined && code !== null && !(typeof code === 'number' && Number.isSafeInteger(code))) return undefined
   return { command, exitCode: typeof code === 'number' ? code : null, status, output }
 }
@@ -788,6 +792,8 @@ class Shown {
       const k = this.#outputs.length
       const lines = output.split('\n')
       if (lines.at(-1) === '') lines.pop()
+      // No line shown: it must not stand for a file of one empty line, whose lines join to '' too.
+      if (!lines.length) continue
       const views = lines.map((raw, j): View => {
         add(this.#raw, raw, [k, j])
         const match = NUMBERED.exec(raw)

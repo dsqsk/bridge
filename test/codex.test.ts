@@ -1078,6 +1078,8 @@ const R_FILES = {
   'src/space.txt': '   \n\t\n',
   'src/gap.ts': 'function second() {\n\n  return 2\n}\n',
   'src/other.ts': 'const other = 1\n\n',
+  // Round eleven: a file of a single empty line.
+  'src/blank.txt': '\n',
 }
 const GAP = R_FILES['src/gap.ts']
 // As `nl -ba` prints it: number right-aligned in six columns, a tab, the line.
@@ -1115,6 +1117,10 @@ test('R1 a cited line must be a whole output line, at its number when numbered',
   assert.equal(await check('function second() {\n', ['src/gap.ts', 2]), REASONS.unread)
   assert.equal(await check('cat: src/space.txt: Operation not permitted\n', ['src/space.txt', 1], 1), REASONS.unread)
   assert.equal(await check('', ['src/space.txt', 2]), REASONS.unread)
+  // Round eleven: no output is not a file of one empty line; that line printed, or numbered, is.
+  assert.equal(await check('', ['src/blank.txt', 1]), REASONS.unread)
+  assert.equal(await check('\n', ['src/blank.txt', 1]), 'reviewed')
+  assert.equal(await check(nl('\n'), ['src/blank.txt', 1]), 'reviewed')
 })
 
 test('R2 only well-formed commands completed before the final answer support it', async t => {
@@ -1142,6 +1148,12 @@ test('R2 only well-formed commands completed before the final answer support it'
   }
   // A command without an exit code is well-formed; its output counts.
   assert.equal(await outcome(f, stream(shell('c', 'cat src/gap.ts', GAP, 0, { exit_code: null }), say('m', 'pass', cite))), 'reviewed')
+  // Round eleven: with the exit_code field missing altogether, it is not evidence, for any status.
+  const { exit_code: __, ...codeless } = read.item
+  assert.equal(await outcome(f, stream({ ...read, item: codeless }, say('m', 'pass', cite))), REASONS.unread)
+  assert.equal(await outcome(f, stream({ ...read, item: { ...codeless, status: 'failed' } }, say('m', 'pass', cite))), REASONS.unread)
+  // A failed command with whole lines before its error still counts.
+  assert.equal(await outcome(f, stream(shell('c', 'cat src/gap.ts x', GAP + 'cat: x: No such file or directory\n', 1), say('m', 'pass', cite))), 'reviewed')
 })
 
 test('R2 observation is capped, evidence is not, and both see the same commands', async t => {
@@ -1191,12 +1203,18 @@ test('R1 R2 runtime: the seven counterexamples never reach ready, valid reads st
     'R1 only the first line, the blank after it cited': stream(shell('c', 'head -1 src/gap.ts', 'function second() {\n'), pass(['src/gap.ts', 2])),
     'R2 the read completed after the answer': stream(pass(['src/gap.ts', 1]), shell('c', 'cat src/gap.ts', GAP)),
     'R2 output without a command': stream({ type: 'item.completed', item: { id: 'c', type: 'command_execution', aggregated_output: GAP, exit_code: 0, status: 'completed' } }, pass(['src/gap.ts', 1])),
+    // Round eleven.
+    'R1 no output for a file of one empty line': stream(shell('c', 'true', ''), pass(['src/blank.txt', 1])),
+    'R2 completed without an exit_code field': stream({ type: 'item.completed', item: { id: 'c', type: 'command_execution', command: 'cat src/gap.ts', aggregated_output: GAP, status: 'completed' } }, pass(['src/gap.ts', 1])),
   }
   const accepted: Record<string, object> = {
     'every file read in full': { mode: 'answer', answer: PASS },
     'a numbered excerpt citing a blank line': stream(shell('c', "nl -ba src/gap.ts | sed -n '1,2p'", nl('function second() {\n\n')), pass(['src/gap.ts', 2])),
     'content before an error': stream(shell('c', 'cat src/r.ts gone.ts', 'return 10\nreturn 1\ncat: gone.ts: No such file or directory\n', 1), pass(['src/r.ts', 2])),
     'read, then two answers': stream(shell('c', 'nl -ba src/gap.ts', nl(GAP)), say('m1', 'revise', [['src/gap.ts', 3]]), say('m2', 'pass', [['src/gap.ts', 4]])),
+    // Round eleven controls.
+    'a file of one empty line printed': stream(shell('c', 'cat src/blank.txt', '\n'), pass(['src/blank.txt', 1])),
+    'an explicit null exit code': stream(shell('c', 'cat src/gap.ts', GAP, 0, { exit_code: null }), pass(['src/gap.ts', 1])),
   }
   for (const [name, scenario] of Object.entries(refused)) {
     const { state, ready, calls } = await viaRuntime(t, scenario)
