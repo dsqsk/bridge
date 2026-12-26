@@ -57,8 +57,8 @@
 
 构造和运行是分开的两步。没有 `check`，也没有 10 分钟放行。
 
-- **构造。**[`liveCodexReviewer`](../src/reviewers.ts#L31) 要求 `allowLive: true`，并要求三个路径都是绝对路径。然后读一次确认记录（[`confirmedReviewer`](../src/codex-billing.ts#L237)），记录不合格就不创建审阅者（reviewers.ts L51）。创建时，记录里的路径和版本被固定下来。构造不启动客户端。
-- **每次 `run`**（[codex.ts L188–L263](../src/codex.ts#L188)）。按下列顺序检查，任一步不过就以对应原因阻塞，不重试：
+- **构造。**[`liveCodexReviewer`](../src/reviewers.ts#L31) 要求 `allowLive: true`，并要求三个路径都是绝对路径。然后读一次确认记录（[`confirmedReviewer`](../src/codex-billing.ts#L237)），记录格式不合格就不创建审阅者（reviewers.ts L51）。构造只检查格式，确认时间是否过期在每次 `run` 时判定。创建时，记录里的路径和版本被固定下来。构造不启动客户端。
+- **每次 `run`**（[codex.ts L188–L263](../src/codex.ts#L188)）。按下列顺序检查，任一步不过就以对应原因阻塞，不重试。例外：取消照常向上传播；额度查询进程可能仍在运行时，`quotaBilling` 抛出 `Unconfirmed`，`run` 继续上抛（[L331](../src/codex.ts#L331)），不当作已结束的普通阻塞：
   1. 真实路径必须等于固定的路径。
   2. 运行 `--version` 和 `login status`（[L343](../src/codex.ts#L343)）。版本须在固定列表内，登录方式须为 ChatGPT。
   3. 检查计费（[L219](../src/codex.ts#L219)、[L326–L339](../src/codex.ts#L326)）。重新读记录，路径、版本仍须与构造时相同（[codex-billing.ts L251–L253](../src/codex-billing.ts#L251)），再按下方判定条件读额度。`exhausted` 以 `quota` 阻塞，其他非 `no-extra-charges` 的结果以 `billing` 阻塞。确认时间默认须在 24 小时内。
@@ -69,8 +69,8 @@
 
 #### 交接席位：宿主声明的 `Profile`
 
-- Bridge 不对交接席位运行 `check`，也不读它的计费。[`Profile`](../src/handoff.ts#L60) 只有 `principal`、`window`、`readOnly`、`memory`、`projects`、`billing`（`capProvable` 和说明）、`external`、`interactive`、`deadline`，没有路径、版本或账户字段。
-- 交互客户端的路径、版本、登录身份、实际计费和能力，由宿主和 KUN 在试点当天核对，然后如实填进 `Profile`。讨论配置里 `statedBilling` 缺 `path`、`account`，只影响讨论参与者，不直接导致交接失败。
+- Bridge 不对交接席位运行 `check`，也不查它的真实账单；但工作要求 `costCap` 时，会检查 `billing.capProvable`，不成立就以 `cost_cap_unprovable` 拒绝（[L528](../src/handoff.ts#L528)）。[`Profile`](../src/handoff.ts#L60)（L60–L76）的字段是 `id`、`role`、`principal`、`window`、`readOnly`、`memory`、`projects`、`billing`（`capProvable` 和说明）、`external`、`interactive`、`deadline`，其中没有路径、版本或账户字段。
+- 交互客户端的身份、路径、版本、端点和实际计费在席位之外由宿主和 KUN 在试点当天核对；`Profile` 里只有实际存在的字段，按各自类型如实填写。讨论配置里 `statedBilling` 缺 `path`、`account`，只影响讨论参与者，不直接导致交接失败。
 - 交接在领取时按 `Profile` 拒绝不合格的席位，见[数据与能力清单](#数据与能力清单逐通道)。
 
 #### 实测 A、B 中的预检
@@ -84,7 +84,7 @@
 [`quotaBilling`](../src/codex-billing.ts#L53) 和 [`assess`](../src/codex-billing.ts#L82) 按下列顺序判断。**遇到第一个 `unknown` 或 `may-charge` 就立即返回，**后面的快照不再看。用尽只做标记，全部看完才返回 `exhausted`。
 
 1. **确认记录**（[L54–L55](../src/codex-billing.ts#L54)、[L72–L78](../src/codex-billing.ts#L72)）。以下任一情况返回 `unknown`，不启动 `app-server`：没有记录；`autoTopUpOff` 不是 `true`；版本不符；账户摘要格式不对；确认时间无法解析、在未来或超过 24 小时。此外，`recordedBilling` 要求记录路径等于真实路径，自动审阅要求路径、版本与构造时相同。
-2. **读取额度**（L57–L65）。启动 `app-server`，失败或超时返回 `unknown`。
+2. **读取额度**（L57–L65）。启动 `app-server`。普通读取错误或超时，且进程清理已确认，才返回 `unknown`。取消向上传播；进程可能仍在运行时抛出 `Unconfirmed`（L62–L64、[L152](../src/codex-billing.ts#L152)），不返回 `unknown`。讨论的计费回调异常另按 [participants.ts L294–L299](../src/participants.ts#L294) 处理。
 3. **响应与账户**（L83–L85）。响应不是对象，或 `accountId` 缺失、为空、摘要不符，返回 `unknown`。
 4. **快照列表**（L87–L93）。总视图 `rateLimits`，加上 `rateLimitsByLimitId` 里的每个桶。桶表存在但不是对象，返回 `unknown`。
 5. **先记下** `ordinaryUsageAllowed === false`，作为用尽标记（L95）。
@@ -118,10 +118,10 @@
 | 版本（A） | `codex-cli 0.163.0` | `2.1.352 (Claude Code)` | `1.6.1` |
 | 配置路径与真实路径一致，登录被接受，账户字段存在（A） | 是（账户来自额度接口） | 是 | 是 |
 | 计费（B 19:24） | 见下表 | 未确认 | 未确认 |
-| 容量 A · 19:22 | 已用 68%、12%，摘要没有注明窗口 | 摘要里没有 | `agy usage` 退出 0，四个值 97%、97%、100%、100%，没有标签 |
+| 容量 A · 19:22 | 总视图 `rateLimits` 的 primary、secondary `usedPercent` 依次为 68%、12%（集成者核对采集脚本），缺窗口时长 | 摘要里没有 | `agy usage` 退出 0，四个值 97%、97%、100%、100%，没有标签 |
 | 容量 B | 19:32:02 `readRateLimits`：`ordinaryUsageAllowed=true`，主快照 primary 已用 95%、secondary 已用 16%，窗口分别为 300 和 10080 分钟 | 本轮没有核实有没有不调用模型的查询命令 | 19:24:42 按标签复核：Gemini 周额度和小时额度的 Remaining 各为 98%。19:25:11 `agy models` 退出 0，列表中有讨论配置指定的 `gemini-4-neon-high` |
 
-- A 和 B 是不同时间的观察，不能拼在一起解读。Codex 的 primary 在 10 分钟内从 68% 变为 95%，本轮没有查明原因，可能不是同一个桶。agy 在 A 中的四个值没有标签，与 B 的两项 Remaining 对不上号。
+- A 和 B 是不同时间的观察，不能拼在一起解读。Codex 的 primary 在 10 分钟内从 68% 变为 95%，两次都取自总视图，不推断差值原因。agy 在 A 中的四个值没有标签，与 B 的两项 Remaining 对不上号。
 - 用量百分比和窗口时长都不能换算成能保证的调用次数。Codex 是否用尽按上面的判定顺序，百分比只是其中一项。代码不解析 `agy usage`，也不预查 Claude 的额度。
 - 系统临时目录不在 `/tmp` 下（`tmpOutsideSlashTmp=true`），满足 [CodexReviewer 对副本位置的要求](../src/codex.ts#L241)。三个客户端的路径和版本都与 2026-12-25 相同。
 
@@ -162,12 +162,12 @@
 | 可读范围 | 权限配置拒绝根目录和 `/tmp`，`:minimal` 系统路径可读，副本可读（[L286–L287](../src/codex.ts#L286)）。实测 B 只证明三个拒读样本，不能推广到所有路径 | 没有证明 | 没有证明 |
 | 预期接收方与实际路由 | 预期是 OpenAI。子进程环境经过白名单（[L317](../src/codex.ts#L317)），19:31:58 没有发现改端点的变量。没有核验实际端点 | 预期是 Anthropic 或 Google。agy 选用非 Gemini 模型时，接收方是谁没有核实。交互环境不继承 Bridge 白名单的保证，端点没有检验 | 同左。审阅材料也会发往这个接收方，须在授权范围内。无法确认数据去向就停止 |
 | 身份与版本 | 每次 `run` 核对真实路径、固定版本和 ChatGPT 登录（[L188–L217](../src/codex.ts#L188)） | `Profile` 没有路径、版本、账户字段，由宿主在试点当天核对。讨论检查看到的版本和登录与席位没有绑定 | 同左 |
-| 计费 | 每次 `run` 重新判定（[L219](../src/codex.ts#L219)、[L326](../src/codex.ts#L326)），顺序见上 | 交接席位只有 `billing.capProvable` 和一个说明字段（[handoff.ts L70](../src/handoff.ts#L70)），Bridge 不核对计费。KUN 须确认所选通道不会额外收费（[plan.md L11](plan.md#L11)） | 同左 |
+| 计费 | 每次 `run` 重新判定（[L219](../src/codex.ts#L219)、[L326](../src/codex.ts#L326)），顺序见上 | 交接席位只有 `billing.capProvable` 和一个说明字段（[handoff.ts L70](../src/handoff.ts#L70)），Bridge 不查真实账单；有 `costCap` 要求时检查 `capProvable`（[L528](../src/handoff.ts#L528)）。KUN 须确认所选通道不会额外收费（[plan.md L11](plan.md#L11)） | 同左 |
 | 项目隔离 | 每次派工前用 `codex sandbox` 在本机自检权限配置（[L257](../src/codex.ts#L257)），网络关闭 | 没有证明。席位必须声明 `projects: 'isolated'`，否则被 `cross_project` 拒绝（[L529](../src/handoff.ts#L529)）。这项声明须由宿主如实给出，没有证据就不能写 `isolated` | 同左。审阅席位同样先过这一项（[L526–L531](../src/handoff.ts#L526)） |
 | 只读与原生记忆 | 进程级写入被拒（实测 B）。`--ephemeral` 只是参数 | 作者本身不需要。但作者领取时，策略指定的审阅者必须合格，否则作者以 `no_independent_reviewer` 被拒（[L541–L551](../src/handoff.ts#L541)） | 必须同时满足 `readOnly: 'enforced'` 和 `memory: 'off'`（[L533–L535](../src/handoff.ts#L533)）。只读未证明，席位自己以 `read_only_unproven` 被拒；记忆为 `on` 或 `unknown`，以 `native_memory` 被拒；任一项不合格，作者也以 `no_independent_reviewer` 被拒。两项目前都没有证据 |
 | 交接容量（`window`） | 不用交接的 `window`。提示长度、文件数量和总大小各有上限，超出就阻塞 | 宿主声明，代码不测量。必需材料放不下就以 `capacity` 拒绝。没有实测值 | 同左 |
 | 额度依据 | 见上方本机实测表，不能换算成调用次数 | agy 部分已知，Claude 未核实 | 同左 |
-| 中断后核对 | 用 `AbortSignal` 终止进程组。真实取消没有测过 | 交出后只能等客户端回答。撤回、停止或超时都按失联处理，工作区保持占用，等人工核对（[执行协议](execution.md#跨客户端交接)）。Bridge 停不了交互客户端 | 同左。迟到的审阅回答一律不登记 |
+| 中断后核对 | 用 `AbortSignal` 终止进程组。真实取消没有测过 | 交出后只能等客户端回答。撤回、停止或超时都按失联处理，工作区保持占用，等人工核对（[执行协议](execution.md#跨客户端交接)）。Bridge 停不了交互客户端 | 同左。迟到的审阅回答不登记为有效回答，但会尝试写入 `late` 追踪记录，调用计数不增加（[L822–L849](../src/handoff.ts#L822)） |
 | 别名与独立性 | 交接按席位的 `principal` 和贡献关系判断独立性（[L541–L551](../src/handoff.ts#L541)），`principal` 由宿主声明，`--identity` 由客户端自报 | 同左。agy 固定 `gemini-` 模型的要求只对讨论参与者生效（[participants.ts L223](../src/participants.ts#L223)） | 同左 |
 
 **别名核对。**逐项比对实际主体、真实路径、登录身份、实际使用的模型和贡献关系。席位的 `principal` 只写一个不透明的标签，席位和文档里都不写账户摘要或身份信息。是不是“不同家族”不是代码条件。旧版威胁模型中“必须属于不同家族”的提案是历史记录，不作为新规则。
@@ -222,7 +222,7 @@
    其他方案由集成者设计并核验，不能因此推断所有方案都不可行。
 4. **计费。**所选通道须确认不会额外收费（L11）：
    - Codex 自动审阅由代码在每次 `run` 时判定，讨论参与者由每次 `check` 判定；
-   - 交接席位（交互作者或审阅者）的计费不在交接的代码路径里，由 KUN 对所选通道明确确认；
+   - 交接席位（交互作者或审阅者）不查真实账单，有 `costCap` 要求时只检查 `billing.capProvable`；所选通道的实际计费由 KUN 明确确认；
    - 只有 Claude 或 agy 担任讨论参与者时，才需要在 `statedBilling` 里补全 `path` 和 `account`。
 
 **风险与建议（不是阻塞）**
@@ -230,7 +230,7 @@
 - Codex 的 primary 在 19:32 时已用 95%，派工时可能变成 `exhausted`，届时按停止处理。
 - 数据保留和训练设置未知。建议 KUN 授权接收方时参考。
 - 真实的取消、额度用尽、登录失效和输出损坏都没有实测。R03 只做正常交接和重启，故障在模拟环境中注入（L107）。
-- 交互客户端的主体、路径和版本由宿主声明，交接本身不核验，靠试点当天人工对照。
+- 交互客户端的身份、路径、版本和端点不在 `Profile` 里，交接本身不核验，靠试点当天在席位外人工对照；`principal` 由宿主声明。
 - 首版阻塞表中的“书面授权”“账户齐备”“当天重签”“固定不同家族”不是 plan 或代码的要求，已撤回。
 
 ### 试点当天怎样预检
@@ -242,8 +242,8 @@
 3. **按通道核对客户端与计费。**三条通道分开做，不互相代替（见[按通道预检](#按通道预检实际运行了什么)）：
    - **讨论参与者：**运行 `check`，但不 `ask`。这一步会运行版本和登录命令，Codex 记录有效时还会读额度。Claude、agy 的 `statedBilling` 默认 30 天内有效。成功只是进程内 10 分钟的放行。
    - **Codex 自动审阅：**确认 `liveCodexReviewer` 能用绝对路径构造成功，记录的路径、版本与本机一致，确认时间在派工时仍在默认 24 小时内。判定在每次 `run` 里发生，没有 10 分钟放行；试点前的讨论 `check` 只作参考。
-   - **交接席位：**Bridge 不检查。宿主和 KUN 核对交互客户端的真实路径、版本、登录身份、实际模型、实际计费和接收方，然后如实填写 `Profile`。讨论配置的声明缺失，不直接判交接失败。
-4. **能力。**按“数据与能力清单”逐项核对所选通道。Codex 版本变化时，重跑 B06 的隔离验证。为每个席位如实声明 `window`、`projects`、`readOnly`、`memory` 和 `principal`；没有证据的一律写 `unknown` 或 `prompt_only`。
+   - **交接席位：**Bridge 不运行 `check`，不查真实账单（有 `costCap` 要求时只检查 `billing.capProvable`）。宿主和 KUN 在席位外核对交互客户端的真实路径、版本、登录身份、实际模型、实际计费和接收方，`Profile` 中实际存在的字段按类型如实填写。讨论配置的声明缺失，不直接判交接失败。
+4. **能力。**按“数据与能力清单”逐项核对所选通道。Codex 版本变化时，重跑 B06 的隔离验证。为每个席位按类型如实声明 `window`、`projects`、`readOnly`、`memory` 和 `principal`：`unknown` 只用于允许该值的 `projects`、`readOnly`、`memory`，`prompt_only` 只属于 `readOnly`；`window` 必须是正安全整数（[handoff.ts L323](../src/handoff.ts#L323)），`principal` 须对应真实主体，两者无法确认就停止，不得用占位值放行。
 5. **停止条件。**遇到以下任一情况就停止，不重试、不换执行器、不降级：
    - 路径、版本、登录或账户变化；
    - 计费最终为 `unknown`、`may-charge` 或 `exhausted`（讨论检查内置的重试之外不再重试）；
