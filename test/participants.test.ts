@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import { chmod, copyFile, mkdir, mkdtemp, readFile, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
+import { Unconfirmed } from '../src/core/executor.ts'
 import { accountKey, quotaBilling, readConfirmation } from '../src/codex-billing.ts'
 import type { BillingStatus } from '../src/codex.ts'
 import { ParticipantError, PROPOSAL_SCHEMA } from '../src/core/discussion.ts'
@@ -486,4 +487,10 @@ test('codex: a reconnect during a completed turn is no failure, an unfinished tu
   assert.deepEqual(await asked(reconnected.participant), { ok: true })
   const cutOff = await setup(t, 'codex', { reconnect: true, cutOff: true })
   await assert.rejects(asked(cutOff.participant), fails(/无法解析/))
+})
+
+test('codex: a billing query whose process may still run refuses the check, like any unclear answer', async t => {
+  const { fake, participant } = await setup(t, 'codex', {}, { billing: async () => { throw new Unconfirmed() } })
+  await assert.rejects(participant.check(live()), fails(/费用/))
+  assert.equal((await fake.calls()).length, 0)
 })

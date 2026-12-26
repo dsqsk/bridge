@@ -18,11 +18,18 @@ const hang = () => {
   process.on('SIGTERM', () => {}) // ignores the polite stop: only SIGKILL ends it
   setInterval(() => {}, 1000)
 }
+// A sleeper outside the process group keeps the output open after this process is gone.
+const escape = () => {
+  const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], { stdio: ['ignore', 'inherit', 'inherit'], detached: true })
+  child.unref()
+  fs.writeFileSync(path.join(home, 'pids.json'), JSON.stringify([process.pid, child.pid]))
+}
 // Records which file was executed: the launcher link or the verified script itself.
 const record = name => fs.appendFileSync(path.join(home, 'probes.log'), name + ' ' + path.basename(process.argv[1]) + '\n')
 
 if (args[0] === '--version') {
   record('version')
+  if (scenario.escapeOn === 'version') escape()
   if (scenario.hangOn === 'version') hang()
   else {
     process.stdout.write('codex-cli ' + (scenario.version ?? '0.163.0') + '\n')
@@ -30,6 +37,7 @@ if (args[0] === '--version') {
   }
 } else if (args[0] === 'login' && args[1] === 'status') {
   record('login')
+  if (scenario.escapeOn === 'login') escape()
   process.stderr.write(scenario.login ?? 'Logged in using ChatGPT\n')
   process.exit(scenario.loginCode ?? 0)
 } else if (args[0] === 'app-server') appServer()
@@ -70,6 +78,7 @@ function sandbox() {
     process.stderr.write('sh: ' + command[0] + ': command not found\n')
     process.exit(127)
   }
+  if (mode === 'escape') escape()
   if (mode === 'signal') process.kill(process.pid, 'SIGKILL')
   if (mode === 'silent') process.exit(1)
   if (mode === 'wrong-content' && command[0] === '/bin/cat') process.exit(1)
@@ -129,6 +138,11 @@ function exec() {
       answer(JSON.stringify(scenario.answer))
       break
     }
+    case 'escape-hang':
+      process.on('SIGTERM', () => {})
+      setInterval(() => {}, 1000)
+      escape()
+      break
     case 'failed':
       emit({ type: 'thread.started', thread_id: 't-1' })
       emit({ type: 'turn.failed', error: { message: scenario.message } })

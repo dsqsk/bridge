@@ -5,8 +5,8 @@ import { lstat, mkdir, mkdtemp, open, readFile, realpath, rm, writeFile } from '
 import { tmpdir } from 'node:os'
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { verifyManifest, type Manifest } from './artifacts.ts'
-import type { Executor, Work } from './core/executor.ts'
-import type { Result } from './core/review.ts'
+import { Unconfirmed, type Executor, type Work } from './core/executor.ts'
+import type { Cause, Result } from './core/review.ts'
 
 // B06: Codex CLI as a read-only code reviewer, run as an unmodified native client
 // (`codex exec`) under the user's own ChatGPT login. The adapter never reads auth files.
@@ -25,7 +25,9 @@ import type { Result } from './core/review.ts'
 // Output is untrusted. An incomplete event stream, any tool use outside the allowed item
 // types, any change to the copy, or evidence that does not name an existing line of a
 // manifest file stops the run. Every failure becomes `blocked` with a
-// reason from a fixed vocabulary, never raw client output.
+// reason from a fixed vocabulary, never raw client output. The exception is a client process
+// that may still be running: then nothing is known to have ended, and the run throws
+// Unconfirmed so that the engine waits for the user.
 
 export type BillingStatus =
   // The user confirmed, at checkedAt, that with this client version the plan cannot draw
@@ -129,6 +131,7 @@ export const REVIEW_SCHEMA = Object.freeze({
 // Fixed vocabulary of blocked reasons.
 export const REASONS = Object.freeze({
   role: 'codex reviews code only',
+  contract: 'review request has a field codex review does not know',
   billing: 'extra charges not ruled out',
   client: 'codex client not as pinned',
   login: 'codex not logged in with ChatGPT',
@@ -147,6 +150,22 @@ export const REASONS = Object.freeze({
   write: 'review copy changed during review',
   evidence: 'codex evidence not found in snapshot',
 })
+
+// Stops the engine tells apart. Any other reason carries no cause.
+const CAUSES: Partial<Record<keyof typeof REASONS, Cause>> = {
+  quota: 'quota', billing: 'permission', login: 'permission', auth: 'permission',
+}
+
+// Everything a review request may carry. The prompt passes on all of it that binds a reviewer;
+// a field added to the contract later stops the review until it is handled here.
+const WORK_FIELDS = ['assignmentId', 'role', 'goal', 'criteria', 'workspace', 'decisions', 'rulings', 'artifact']
+
+function known(work: Work & { readonly role: 'reviewer' }): boolean {
+  const only = (value: object, names: readonly string[]) => Object.keys(value).every(name => names.includes(name))
+  return only(work, WORK_FIELDS) && only(work.artifact, ['kind', 'snapshot', 'evidence']) &&
+    (work.decisions ?? []).every(item => only(item, ['id', 'question', 'choice'])) &&
+    (work.rulings ?? []).every(item => only(item, ['from', 'act', 'note']) && item.from === 'user')
+}
 
 export class CodexReviewer implements Executor {
   readonly id: string
@@ -167,6 +186,7 @@ export class CodexReviewer implements Executor {
   async run(work: Work, signal: AbortSignal): Promise<Result> {
     signal.throwIfAborted()
     if (work.role !== 'reviewer' || work.artifact.kind !== 'code') return blocked('role')
+    if (!known(work)) return blocked('contract')
     const options = this.#options
     const env = environment(options.env ?? process.env)
     const limits = { timeoutMs: options.timeoutMs ?? 15 * 60_000, killGraceMs: options.killGraceMs ?? 5_000 }
@@ -185,7 +205,8 @@ export class CodexReviewer implements Executor {
     let probe: Probe
     try {
       probe = await probeClient(path, env, signal, limits.killGraceMs)
-    } catch {
+    } catch (error) {
+      if (error instanceof Unconfirmed) throw error
       signal.throwIfAborted()
       return blocked('client')
     }
@@ -235,10 +256,9 @@ export class CodexReviewer implements Executor {
       signal.throwIfAborted()
       if (!isolated) return blocked('isolation')
 
-      const run = await execute(path, codexArgs(bundle, schema, profile), { cwd: bundle, env, input: request, signal, ...limits })
+      const run = await ended(path, codexArgs(bundle, schema, profile), { cwd: bundle, env, input: request, signal, ...limits })
       if (run.aborted) throw signal.reason ?? abortError()
       if (run.timedOut) return blocked('timeout')
-      if (run.lingering) return blocked('failed')
 
       // The profile is the barrier; this compare is the fallback evidence of no writes.
       if (!(await verifyManifest(bundle, manifest)).ok) return blocked('write')
@@ -301,7 +321,8 @@ async function billingCheck(options: CodexOptions, client: Client, signal: Abort
   let status: BillingStatus
   try {
     status = await options.billing(client, signal)
-  } catch {
+  } catch (error) {
+    if (error instanceof Unconfirmed) throw error
     return 'billing'
   }
   if (status?.kind === 'exhausted') return 'quota'
@@ -315,15 +336,15 @@ async function billingCheck(options: CodexOptions, client: Client, signal: Abort
 // Asks the verified client for its version and login method. Neither command calls a model.
 async function probeClient(path: string, env: Readonly<Record<string, string>>, signal: AbortSignal, killGraceMs: number): Promise<Probe> {
   const options = { cwd: tmpdir(), env, input: '', timeoutMs: 30_000, killGraceMs, signal }
-  const version = await execute(path, ['--version'], options)
+  const version = await ended(path, ['--version'], options)
   if (version.aborted) throw signal.reason ?? abortError()
   const v = /^codex-cli\s+(\S+)\s*$/m.exec(version.stdout)
-  if (version.code !== 0 || version.timedOut || version.lingering || !v?.[1]) throw new Error('version unavailable')
-  const login = await execute(path, ['login', 'status'], options)
+  if (version.code !== 0 || version.timedOut || !v?.[1]) throw new Error('version unavailable')
+  const login = await ended(path, ['login', 'status'], options)
   if (login.aborted) throw signal.reason ?? abortError()
   // `login status` prints to stderr in current releases; only the method is kept.
   const l = /Logged in using (ChatGPT|an API key)/.exec(login.stdout + '\n' + login.stderr)
-  const ok = login.code === 0 && !login.timedOut && !login.lingering
+  const ok = login.code === 0 && !login.timedOut
   return { version: v[1], login: ok && l?.[1] ? l[1] : 'none' }
 }
 
@@ -340,14 +361,13 @@ interface IsolationTargets {
 // requires: a staged file is readable with its exact content, files outside the copy (the
 // live workspace among them) are refused, and nothing can be created in the copy. A negative
 // check passes only on an explicit permission denial of an existing target: a launch
-// failure, a signal, a timeout, overflowing or lingering output, or a missing target proves
-// nothing. A profile that fails to load fails the first check, so the dispatch is refused.
+// failure, a signal, a timeout, overflowing output, or a missing target proves nothing. A profile that fails to load fails the first check, so the dispatch is refused.
 async function checkIsolation(path: string, env: Readonly<Record<string, string>>, profile: string,
   targets: IsolationTargets, signal: AbortSignal, killGraceMs: number): Promise<boolean> {
-  const sandbox = (command: string[]) => execute(path,
+  const sandbox = (command: string[]) => ended(path,
     [...profileOverrides(profile), 'sandbox', '-P', profile, '-C', targets.bundle, '--', ...command],
     { cwd: targets.bundle, env, input: '', timeoutMs: 30_000, killGraceMs, signal })
-  const clean = (run: Run) => !run.aborted && !run.timedOut && !run.lingering && !run.overflow && run.code !== null
+  const clean = (run: Run) => !run.aborted && !run.timedOut && !run.overflow && run.code !== null
   const denied = (run: Run) => clean(run) && run.code !== 0 && run.code !== 126 && run.code !== 127 &&
     DENIED.test(run.stderr + '\n' + run.stdout)
   const probe = join(targets.bundle, '.bridge-write-probe')
@@ -418,9 +438,10 @@ function countLines(bytes: Buffer) {
   return bytes[bytes.length - 1] === 0x0a ? count : count + 1
 }
 
-// Only the task's goal, criteria and the list of staged files. No session, no author
-// rationale, no paths outside the copy. Undefined when it would exceed the limit: nothing,
-// least of all a criterion, is dropped silently.
+// Only the task's goal, criteria, what the user decided or said, and the list of staged files.
+// No session, no author rationale, no paths outside the copy. Undefined when it would exceed
+// the limit: nothing, least of all a criterion or a decision, is dropped silently. Decisions
+// may quote an executor, so each is one line of JSON that cannot pass for other lines.
 export function prompt(work: Work, manifest: Manifest): string | undefined {
   const lines = [
     'You are an independent code reviewer. Review the files in the current directory read-only.',
@@ -431,15 +452,24 @@ export function prompt(work: Work, manifest: Manifest): string | undefined {
     'Acceptance criteria:',
     ...work.criteria.map(item => '- ' + item),
     '',
+    ...section('Decisions of the user, binding for this review (JSON):',
+      (work.decisions ?? []).map(({ question, choice }) => ({ question, choice }))),
+    ...section('What the user said after this task had stopped (JSON):',
+      (work.rulings ?? []).map(({ act, note }) => ({ act, note }))),
     'Files under review:',
     ...manifest.files.map(file => '- ' + file.path),
     '',
-    'Answer with JSON matching the given schema. verdict: "pass" only if every criterion is met,',
+    'Answer with JSON matching the given schema. verdict: "pass" only if every criterion is met',
+    'and no decision of the user is contradicted,',
     '"revise" if the author must change something, "dispute" if the criteria cannot be judged.',
     'findings: at least one entry; each names a reviewed file (path exactly as listed), a line and a short note.',
   ]
   const text = lines.join('\n')
   return text.length > LIMITS.promptChars ? undefined : text
+}
+
+function section(title: string, items: readonly object[]): string[] {
+  return items.length ? [title, ...items.map(item => '- ' + JSON.stringify(item)), ''] : []
 }
 
 export interface Run {
@@ -534,6 +564,15 @@ export function execute(command: string, args: readonly string[], options: ExecO
       })
     })
   })
+}
+
+// Runs a client for the reviewer. Output still held open after the client exited means that a
+// process got out of its group and may go on, whatever else happened to the run: a cancel or
+// a timeout does not make it ended.
+async function ended(command: string, args: readonly string[], options: ExecOptions): Promise<Run> {
+  const run = await execute(command, args, options)
+  if (run.lingering) throw new Unconfirmed()
+  return run
 }
 
 function group(pid: number | undefined, signal: NodeJS.Signals) {
@@ -682,7 +721,8 @@ function object(value: unknown): Record<string, unknown> {
 }
 
 function blocked(reason: keyof typeof REASONS): Result {
-  return Object.freeze({ kind: 'blocked', reason: REASONS[reason] })
+  const cause = CAUSES[reason]
+  return Object.freeze({ kind: 'blocked', reason: REASONS[reason], ...(cause ? { cause } : {}) })
 }
 
 function abortError() {

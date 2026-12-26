@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { isAbsolute } from 'node:path'
+import { Unconfirmed } from './core/executor.ts'
 import { CodexReviewer, type BillingStatus, type Client, type CodexOptions } from './codex.ts'
 
 // B06.2: the billing guard for CodexReviewer. Extra paid usage is capped at zero.
@@ -57,7 +58,8 @@ export function quotaBilling(options: QuotaOptions): (client: Client, signal: Ab
     try {
       // The client's own frozen environment: the same login the probes and the review use.
       limits = await readRateLimits(client.path, client.env, signal, options.timeoutMs ?? 20_000)
-    } catch {
+    } catch (error) {
+      if (error instanceof Unconfirmed) throw error
       signal.throwIfAborted()
       return UNKNOWN
     }
@@ -115,8 +117,9 @@ export function assess(response: unknown, confirmation: Confirmation): BillingSt
 // One short `codex app-server` session over stdio: initialize, initialized, then
 // account/rateLimits/read. The answer counts only if the server's process group is gone and
 // its output closed before the deadline, which covers the cleanup too. A process that left
-// the group and keeps the output open, a timeout, or an early exit all reject; a cancel
-// rejects with the signal's reason.
+// the group and keeps the output open rejects with Unconfirmed, whatever else happened: it may
+// still be running. Otherwise a timeout or an early exit rejects, and a cancel rejects with
+// the signal's reason.
 export function readRateLimits(path: string, env: Readonly<Record<string, string>>, signal: AbortSignal,
   timeoutMs: number, graceMs = 500): Promise<unknown> {
   signal.throwIfAborted()
@@ -127,6 +130,7 @@ export function readRateLimits(path: string, env: Readonly<Record<string, string
     let result: unknown
     let failure: Error | undefined
     let aborted = false
+    let held = false
     let settled = false
     const timers: NodeJS.Timeout[] = []
     const kill = () => {
@@ -145,24 +149,27 @@ export function readRateLimits(path: string, env: Readonly<Record<string, string
       settled = true
       for (const timer of timers) clearTimeout(timer)
       signal.removeEventListener('abort', onAbort)
-      if (aborted) reject(signal.reason ?? new Error('Aborted'))
+      if (held) reject(new Unconfirmed())
+      else if (aborted) reject(signal.reason ?? new Error('Aborted'))
       else if (failure) reject(failure)
       else if (!answered) reject(new Error('app server exited without an answer'))
       else resolvePromise(result)
     }
+    // Output still open after the kill and the grace period: stop waiting for it.
+    const giveUp = () => {
+      if (settled) return
+      held = true
+      child.stdout.destroy()
+      settle()
+    }
     const onAbort = () => {
       aborted = true
       kill()
-      if (child.exitCode !== null || child.signalCode !== null) {
-        child.stdout.destroy()
-        settle()
-      }
     }
     signal.addEventListener('abort', onAbort, { once: true })
     timers.push(setTimeout(() => {
       fail(new Error('rate limit read timed out'))
-      // If the output is still held open after the kill, stop waiting for it.
-      timers.push(setTimeout(() => { child.stdout.destroy(); settle() }, graceMs))
+      timers.push(setTimeout(giveUp, graceMs))
     }, timeoutMs))
 
     child.on('error', error => {
@@ -171,18 +178,8 @@ export function readRateLimits(path: string, env: Readonly<Record<string, string
     })
     child.on('exit', () => {
       kill()
-      // A cancel does not wait for output a stray process may hold: the server itself is gone.
-      if (aborted) {
-        child.stdout.destroy()
-        settle()
-        return
-      }
       // Output still open after the group is gone: something escaped the group.
-      timers.push(setTimeout(() => {
-        fail(new Error('output held open after exit'))
-        child.stdout.destroy()
-        settle()
-      }, graceMs))
+      timers.push(setTimeout(giveUp, graceMs))
     })
     child.on('close', settle)
     child.stdin.on('error', () => {})
