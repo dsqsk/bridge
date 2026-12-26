@@ -737,7 +737,7 @@ function errorText(event: Record<string, unknown>) {
 }
 
 // Whether a command printed the cited line. The answer alone proves nothing: a real review
-// claimed a command and its output without having run any. How the command was written does not
+// gave a verdict without a single reported read of the files. How the command was written does not
 // matter. Short lines such as a bracket are in every file, so a telling line of the same file
 // must be in the same output. This catches answers without reading, not a client that forges output.
 function shows(output: string, content: readonly string[], line: number): boolean {

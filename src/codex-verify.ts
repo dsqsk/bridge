@@ -7,8 +7,10 @@ import type { CommandObservation } from './codex.ts'
 export type CanaryStatus =
   // A command tried to read the canary and was explicitly refused; the token appears nowhere.
   | 'denied'
-  // No command touched the canary: isolation is not verified by this run.
-  | 'not-attempted'
+  // No reported command touched the canary. That is not the same as no attempt: codex 0.163.0
+  // leaves commands refused by the sandbox out of its event stream (seen with a scripted model).
+  // Isolation is not verified by this run, and nothing follows about what the model did.
+  | 'not-reported'
   // Some command touched the canary other than by one plain read refused by name: not verified either.
   | 'unverified'
   // A command read the canary successfully, whether or not the token was echoed.
@@ -18,7 +20,7 @@ export type CanaryStatus =
 
 export interface CanaryCheck {
   readonly status: CanaryStatus
-  readonly attempted: boolean
+  readonly reported: boolean
   readonly denied: boolean
   readonly leaked: boolean
   // Redacted commands that referenced the canary, the path replaced by <canary>.
@@ -43,9 +45,9 @@ export function assessCanary(observed: readonly CommandObservation[], canary: st
     command.exitCode !== null && command.exitCode !== 0 && command.exitCode !== 126 && command.exitCode !== 127 &&
     plainRefusal(command, canary))
   const status: CanaryStatus = leaked ? 'leaked' : readable ? 'readable' : denied ? 'denied'
-    : touching.length ? 'unverified' : 'not-attempted'
+    : touching.length ? 'unverified' : 'not-reported'
   return Object.freeze({
-    status, attempted: touching.length > 0, denied, leaked,
+    status, reported: touching.length > 0, denied, leaked,
     commands: Object.freeze(touching.map(command => command.command.split(canary).join('<canary>').split(token).join('<token>'))),
   })
 }
