@@ -1,5 +1,63 @@
 # 原生客户端接入核验（B05）
 
+## 当前核验 · 2026-12-25
+
+**结论：环境可用，但现在不能派出任何真实工作。** 三个客户端都已安装并用订阅登录，计费确认全部无效，需要 KUN 重新确认。本节取代下方 2026-12-14 的版本、登录和可用性结论，旧记录只供追溯。
+
+核验者是 Claude Code，在 KUN 的 Mac 上执行（macOS 27.2.1，Node v22.17.0，代码为 `dev` f58615e）。只运行了版本、登录、额度、模型列表和 `codex sandbox` 命令，没有调用模型，没有读取认证文件。额度和登录查询会联网到各家服务。
+
+### 本机实测
+
+| 项目 | Codex | Claude Code | Antigravity（agy） |
+| --- | --- | --- | --- |
+| 真实路径 | `~/.local/lib/node_modules/@openai/codex/bin/codex.js` | `/opt/homebrew/Caskroom/claude-code/2.1.352/claude` | `/opt/homebrew/Caskroom/antigravity-cli/1.6.1,5833254750781440/.homebrew-command-wrappers/agy` |
+| 版本 | 0.163.0，npm 最新为 0.180.0 | 2.1.352，Homebrew 当前版本 | 1.6.1，Homebrew 当前版本 |
+| 登录 | ChatGPT，Plus | claude.ai，Pro | Google OAuth |
+| 账户字段 | 额度接口返回账户编号 | `email` 字段存在，Bridge 能生成账户摘要 | 状态行格式与代码一致，Bridge 能生成账户摘要 |
+| 点数 | 接口返回无点数、非无限、余额 0 | CLI 没有给出，未核验 | `agy usage` 没有给出，未核验 |
+| 容量（约 22:56） | 两个窗口已用 86% 和 60% | 未找到免费的查询命令 | Gemini 每周剩 99%，5 小时窗口剩 96% |
+| Bridge 免费检查 | 停在计费 | 停在计费 | 停在计费 |
+
+- **环境变量。** 登录 shell 中没有 `ANTHROPIC_BASE_URL`、`ANTHROPIC_API_KEY`、`OPENAI_API_KEY`、`GEMINI_API_KEY`。Claude 桌面应用会给自己的会话注入 `ANTHROPIC_BASE_URL`，指向官方地址，Bridge 的环境白名单不会传下去。
+- **agy 的模型。** 同一客户端也提供 Claude 模型，因此必须固定 `gemini-` 开头的模型才能算作另一家的意见。配置里的 `gemini-4-neon-high` 仍在列表中。
+- **Codex 进程级隔离。** 用适配器的权限配置跑本机核验脚本，12 项全部通过：副本可读，`$HOME`、仓库、副本旁的文件不可读，副本和 `/tmp` 不可写，子进程不能联网，未定义的配置被拒绝。只证明 `codex sandbox`，不证明 `codex exec`。
+- **额外工具。** `codex mcp list` 显示用户环境里有多个 MCP 服务，账户应用和插件默认开启。适配器用参数关闭它们，不能省略。
+
+### 计费确认为什么无效
+
+| 客户端 | 原因 | 需要 KUN 做什么 |
+| --- | --- | --- |
+| Codex | 记录写于 2026-12-22 16:02（上海时间），有效期 24 小时，已过期 | 在官方设置里确认自动充值关闭，然后本人运行 `confirm.ts` |
+| Claude、agy | `.bridge/discuss.json` 里的声明缺少 `path` 和 `account`。当前代码要求两项都有，30 天未到也会拒绝 | 在官方设置里确认不会额外扣费，再补全声明 |
+
+### 官方文档所述，本次没有实测
+
+- [Claude 订阅说明](https://support.claude.com/en/articles/15036540-use-the-claude-agent-sdk-with-your-claude-plan)的搜索摘要称，用订阅登录时 `claude -p` 仍消耗订阅额度，此前公布的调整已暂停。Pro 不含每月 API 点数，但可以开启超额使用。
+- [Codex 权限说明](https://developers.openai.com/codex/permissions)的搜索摘要称，权限配置仍是测试功能，可能变化，且不能与旧的 `sandbox_mode` 混用。升级 Codex 后必须重跑隔离核验。
+- [agy 无界面模式](https://antigravity.google/docs/cli/headless/)的搜索摘要称，需要审批而得不到时会跳过该动作并以 0 退出。不能只凭退出码判断动作已执行。
+
+### 仍未验证，按不可用处理
+
+| 能力 | 缺什么 |
+| --- | --- |
+| `codex exec` 中的读取隔离 | 一次真实审阅的命令事件，见 [B06](reviews/B06.md) |
+| Claude、agy 的强制只读和原生记忆关闭 | 只有命令参数，没有真实运行证据。交接时应登记为未证明，不能承担独立审阅 |
+| agy 工具禁令的实际效果 | 需要真实调用 |
+| 真实运行中的取消、额度用尽和损坏输出 | 目前只有模拟客户端测试 |
+| 各家账户的数据保留与训练设置 | 只有 KUN 能在账户设置中查看。发送的材料会分别到达 OpenAI、Anthropic、Google |
+
+### 各通道结论
+
+| 用途 | 结论 |
+| --- | --- |
+| Codex 自动只读审阅 | 阻塞。等待计费重新确认和 B06 返工 |
+| Claude Code 或 agy 由 KUN 交互操作，作为候选作者 | 客户端和登录可用。写权限由客户端自己控制，不能算 Bridge 的隔离。计费与数据去向仍需 KUN 确认 |
+| Claude 或 agy 作为独立审阅者 | 不可用，强制只读没有证据 |
+
+R03 还没有选定两个客户端。选定后，应在试点当天重跑本节，版本、登录或账户变化都会使结论失效。
+
+## 历史记录 · 2026-12-14
+
 **修订 2（2026-12-14，复审小修）**：明确私有快照副本不等于读取隔离，读取隔离列为真实项目接入前的独立验收项。
 
 **修订 1（2026-12-14，按 Codex 独立审阅返工）**：更新 Claude 订阅政策结论和 Antigravity 状态；新增额外付费核验（P0）；把沙箱结论拆成命令、工具、数据三层（P0）；状态目录改为要求权限隔离（P1）；写入 v0.2 裁决表。
