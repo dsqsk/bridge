@@ -11,12 +11,16 @@ import { posix } from 'node:path'
 // ended by a newline or by the end of the output. Anything Bridge cannot work out (a tool or
 // option it does not model, shell expansion, a redirect, a change of directory) shows nothing.
 //
-// Understood: `cat [-n]`, `nl [-ba|-bt]`, `sed -n 'A,Bp'`, `head`/`tail` by lines, `grep -n` and
-// `rg -n` on one file, `echo`; pipes of these, sequences with `;`, `&&` or newlines; program
-// names bare or under a system bin directory; and one `sh|bash|zsh|dash|ksh -c` wrapper level,
-// as Codex reports commands (`/bin/zsh -lc '...'`).
-// A command that exited 0 must print exactly that; one that failed (or has no exit code) keeps
-// the whole lines it printed before its output departs from that.
+// Understood: `cat [-n]`, `nl [-ba|-bt]`, `sed -n 'A,Bp'`, `head`/`tail` by lines, `echo`; pipes
+// of these up to MAX_STAGES, sequences with `;`, `&&` or newlines; program names bare or under a
+// system bin directory; and one `sh|bash|zsh|dash|ksh -c` wrapper level, as Codex reports
+// commands (`/bin/zsh -lc '...'`). `grep -n`/`rg -n` on one file, and an operand that is not a
+// file of the copy (an error line), count only in a command of that one program, with no pipe
+// and no sequence: in a sequence, where one part ends and which ran cannot be told.
+// A single command that exited 0 must print exactly that; one that failed (or has no exit code)
+// keeps the whole lines it printed before its output departs from that. A sequence counts only
+// with exit 0 and exactly that output.
+// Lines are worked out on demand from the staged ones, never copied per operand or per stage.
 // This catches answers without reading, not a client that forges output.
 
 // A reviewed file as staged: its text and its lines (a final newline does not open a line).
@@ -28,7 +32,6 @@ export interface Source {
 // One output line that a command prints: the text, other forms that common implementations
 // print instead, whether a newline ends it, and the file line it shows, if any.
 interface Line {
-  readonly kind: 'line'
   readonly text: string
   readonly alts?: readonly string[]
   readonly newline: boolean
@@ -46,7 +49,13 @@ interface Matches {
   readonly kind: 'matches'
   readonly path: string
 }
-type Expected = Line | Failure | Matches
+// Output lines worked out on demand.
+interface Lines {
+  readonly kind: 'lines'
+  readonly length: number
+  at(i: number): Line
+}
+type Expected = Lines | Failure | Matches
 
 export function sourceOf(content: string | readonly string[]): Source {
   if (typeof content !== 'string') return { text: content.map(line => line + '\n').join(''), lines: content }
@@ -69,8 +78,8 @@ export class Evidence {
     files: ReadonlyMap<string, Source>, roots: readonly string[] = []) {
     for (const { command, output, exitCode } of commands) {
       const expected = expect(command, files, roots)
-      if (!expected) continue
-      for (const [path, i] of shownBy(output, expected, files, exitCode !== 0)) {
+      if (!expected || (!expected.single && exitCode !== 0)) continue
+      for (const [path, i] of shownBy(output, expected.items, files, exitCode !== 0)) {
         let set = this.#shown.get(path)
         if (!set) this.#shown.set(path, set = new Set())
         set.add(i)
@@ -201,17 +210,66 @@ function parts(command: string, depth = 0): string[][][] | undefined {
   return result.length ? result : undefined
 }
 
-// What the command prints, or undefined if Bridge cannot tell.
-function expect(command: string, files: ReadonlyMap<string, Source>, roots: readonly string[]): Expected[] | undefined {
+// Pipes longer than this are not worked out.
+const MAX_STAGES = 8
+
+// What the command prints, or undefined if Bridge cannot tell; single when it is one pipeline.
+function expect(command: string, files: ReadonlyMap<string, Source>, roots: readonly string[]): { items: Expected[], single: boolean } | undefined {
   const all = parts(command)
   if (!all) return undefined
-  const expected: Expected[] = []
+  const items: Expected[] = []
   for (const pipeline of all) {
     const part = evaluate(pipeline, files, roots)
     if (!part) return undefined
-    expected.push(...part)
+    // grep lines and error lines have no length known in advance: in a sequence they could be
+    // credited with what another part printed, or stand for a part that never ran.
+    if (all.length > 1 && part.some(item => item.kind !== 'lines')) return undefined
+    for (const item of part) items.push(item)
   }
-  return expected
+  return { items, single: all.length === 1 }
+}
+
+// A tool of the table, not a property every object has.
+function toolOf(name: string | undefined) {
+  return name !== undefined && Object.hasOwn(TOOLS, name) ? TOOLS[name] : undefined
+}
+
+const EMPTY: Lines = { kind: 'lines', length: 0, at: () => { throw new RangeError('no line') } }
+
+const one = (line: Line): Lines => ({ kind: 'lines', length: 1, at: () => line })
+
+// Lines from..to (end excluded) of others, by reference.
+function slice(lines: Lines, from: number, to: number): Lines {
+  from = Math.max(0, from)
+  to = Math.min(lines.length, to)
+  if (from >= to) return EMPTY
+  if (from === 0 && to === lines.length) return lines
+  return { kind: 'lines', length: to - from, at: i => lines.at(from + i) }
+}
+
+// Several sequences of lines, one after another.
+function join(pieces: readonly Lines[]): Lines {
+  const used = pieces.filter(piece => piece.length)
+  if (used.length <= 1) return used[0] ?? EMPTY
+  const starts: number[] = []
+  let length = 0
+  for (const piece of used) {
+    starts.push(length)
+    length += piece.length
+  }
+  return {
+    kind: 'lines', length,
+    at(i) {
+      let lo = 0
+      let hi = used.length - 1
+      while (lo < hi) {
+        const mid = (lo + hi + 1) >> 1
+        if (starts[mid]! <= i) lo = mid
+        else hi = mid - 1
+      }
+      return used[lo]!.at(i - starts[lo]!)
+    },
+  }
 }
 
 // A file of the copy named by an operand, relative to the copy or absolute inside it.
@@ -228,28 +286,47 @@ function resolveOperand(word: string, files: ReadonlyMap<string, Source>, roots:
 }
 
 // The lines of a file as a tool reads them.
-function read(path: string, source: Source): Line[] {
+function read(path: string, source: Source): Lines {
   const last = source.lines.length - 1
-  return source.lines.map((text, i) => ({ kind: 'line', text, newline: i < last || source.text.endsWith('\n'), from: [path, i] }))
+  const ends = source.text.endsWith('\n')
+  return { kind: 'lines', length: source.lines.length, at: i => ({ text: source.lines[i]!, newline: i < last || ends, from: [path, i] }) }
 }
 
 // Files read one after another, as cat prints them: a last line without a newline runs into
 // the next file's first line, and that line shows neither.
-function concat(streams: readonly Line[][]): Line[] {
-  const out: Line[] = []
+function concat(streams: readonly Lines[]): Lines {
+  if (streams.length === 1) return streams[0]!
+  const pieces: Lines[] = []
+  let carry: Line | undefined
   for (const stream of streams) {
-    for (const line of stream) {
-      const last = out.at(-1)
-      if (last && !last.newline) out[out.length - 1] = { kind: 'line', text: last.text + line.text, newline: line.newline }
-      else out.push(line)
+    if (!stream.length) continue
+    let start = 0
+    if (carry) {
+      const first = stream.at(0)
+      const merged: Line = { text: carry.text + first.text, newline: first.newline }
+      carry = undefined
+      start = 1
+      if (stream.length === 1 && !merged.newline) {
+        carry = merged
+        continue
+      }
+      pieces.push(one(merged))
+      if (stream.length === 1) continue
+    }
+    const last = stream.at(stream.length - 1)
+    if (last.newline) pieces.push(slice(stream, start, stream.length))
+    else {
+      pieces.push(slice(stream, start, stream.length - 1))
+      carry = last
     }
   }
-  return out
+  if (carry) pieces.push(one(carry))
+  return join(pieces)
 }
 
 // How a tool changes the lines it reads, and how many file operands it takes.
 interface Tool {
-  readonly transform: (lines: Line[]) => Line[]
+  readonly transform: (lines: Lines) => Lines
   readonly operands: readonly string[]
   readonly most: number
 }
@@ -260,31 +337,32 @@ function evaluate(pipeline: readonly string[][], files: ReadonlyMap<string, Sour
   const args = first!.slice(1)
   if (name === 'echo') {
     if (rest.length || args.some(arg => arg.startsWith('-'))) return undefined
-    return [{ kind: 'line', text: args.join(' '), newline: true }]
+    return [one({ text: args.join(' '), newline: true })]
   }
   if (name === 'grep' || name === 'egrep' || name === 'fgrep' || name === 'rg') {
     return rest.length ? undefined : grep(name, first![0]!, args, files, roots)
   }
-  const tool = name === undefined ? undefined : TOOLS[name]?.(args)
+  if (pipeline.length > MAX_STAGES) return undefined
+  const tool = toolOf(name)?.(args)
   if (!tool || !tool.operands.length || tool.operands.length > tool.most) return undefined
   // Each operand is a file of the copy, or an error line about it (missing, a directory, outside).
-  const read_ = tool.operands.map((operand): Line[] | Failure => {
+  const read_ = tool.operands.map((operand): Lines | Failure => {
     const path = resolveOperand(operand, files, roots)
     return path === undefined ? { kind: 'error', prefixes: [name + ': ', first![0] + ': '], operand } : read(path, files.get(path)!)
   })
-  if (read_.some(item => !Array.isArray(item))) {
+  if (read_.some(item => item.kind === 'error')) {
     // An error goes to stderr, apart from what flows down a pipe: only a plain cat writes both
     // in the order of its operands.
     if (rest.length || (tool.operands.length > 1 && name !== 'cat')) return undefined
-    return read_.flatMap((item): Expected[] => Array.isArray(item) ? item : [item])
+    return read_
   }
-  let lines = tool.transform(concat(read_ as Line[][]))
+  let lines = tool.transform(concat(read_ as Lines[]))
   for (const stage of rest) {
-    const next = TOOLS[program(stage[0]) ?? '']?.(stage.slice(1))
+    const next = toolOf(program(stage[0]))?.(stage.slice(1))
     if (!next || next.operands.length) return undefined
     lines = next.transform(lines)
   }
-  return lines
+  return [lines]
 }
 
 // Options and operands, with `--` ending the options. A lone `-` (standard input) is refused.
@@ -293,7 +371,7 @@ function split(args: readonly string[], option: (arg: string, next: () => string
   for (let i = 0; i < args.length; i++) {
     const arg = args[i]!
     if (arg === '--') {
-      operands.push(...args.slice(i + 1))
+      for (const rest of args.slice(i + 1)) operands.push(rest)
       break
     }
     if (arg === '-') return undefined
@@ -311,14 +389,24 @@ const count = (text: string | undefined) => text !== undefined && /^\d+$/.test(t
 // `nl` and `cat -n` print a line number right-aligned in six columns and a tab. `nl -bt`
 // leaves blank lines unnumbered: six spaces and a tab (BSD) or seven spaces (GNU).
 function numbered(all: boolean) {
-  return (lines: Line[]) => {
-    let n = 0
-    return lines.map((line): Line => {
-      if (!all && line.text === '') return { ...line, text: ' '.repeat(6) + '\t', alts: [' '.repeat(7)] }
-      n++
-      const { alts: _, ...rest } = line
-      return { ...rest, text: String(n).padStart(6) + '\t' + line.text }
-    })
+  return (lines: Lines): Lines => {
+    // With -bt a number counts the lines with text up to it, worked out as far as asked.
+    const numbers = all ? undefined : new Uint32Array(lines.length)
+    let filled = 0
+    const number = (i: number) => {
+      if (!numbers) return i + 1
+      for (; filled <= i; filled++) numbers[filled] = (filled ? numbers[filled - 1]! : 0) + (lines.at(filled).text === '' ? 0 : 1)
+      return numbers[i]!
+    }
+    return {
+      kind: 'lines', length: lines.length,
+      at(i) {
+        const line = lines.at(i)
+        if (!all && line.text === '') return { ...line, text: ' '.repeat(6) + '\t', alts: [' '.repeat(7)] }
+        const { alts: _, ...rest } = line
+        return { ...rest, text: String(number(i)).padStart(6) + '\t' + line.text }
+      },
+    }
   }
 }
 
@@ -357,7 +445,7 @@ const TOOLS: Record<string, (args: readonly string[]) => Tool | undefined> = {
         const at = (address: string) => address === '$' ? lines.length : Number(address)
         const from = at(a!)
         const to = b === undefined ? from : Math.max(from, at(b))
-        return from < 1 ? [] : lines.slice(from - 1, to)
+        return from < 1 ? EMPTY : slice(lines, from - 1, to)
       },
     }
   },
@@ -369,16 +457,16 @@ const TOOLS: Record<string, (args: readonly string[]) => Tool | undefined> = {
       n = value
       return true
     })
-    return operands && { transform: lines => lines.slice(0, n), operands, most: 1 }
+    return operands && { transform: lines => slice(lines, 0, n), operands, most: 1 }
   },
   tail(args) {
-    let keep = (lines: Line[]) => lines.slice(-10)
+    let keep = (lines: Lines) => slice(lines, lines.length - 10, lines.length)
     const operands = split(args, (arg, next) => {
       const text = arg === '-n' ? next() : arg.startsWith('-n') ? arg.slice(2) : arg.slice(1)
       const from = text?.startsWith('+') ? count(text.slice(1)) : undefined
       const last = count(text)
-      if (from !== undefined) keep = lines => lines.slice(Math.max(from - 1, 0))
-      else if (last !== undefined) keep = lines => last ? lines.slice(-last) : []
+      if (from !== undefined) keep = lines => slice(lines, from - 1, lines.length)
+      else if (last !== undefined) keep = lines => slice(lines, lines.length - last, lines.length)
       else return false
       return true
     })
@@ -432,6 +520,11 @@ function shownBy(output: string, expected: readonly Expected[], files: ReadonlyM
       }
       pos = next
     } else if (item.kind === 'matches') {
+      // grep lines stand alone (see expect), from the start of the output.
+      if (pos !== 0) {
+        matched = false
+        break
+      }
       const lines = files.get(item.path)!.lines
       let last = 0
       while (pos < output.length) {
@@ -447,19 +540,27 @@ function shownBy(output: string, expected: readonly Expected[], files: ReadonlyM
         pos = next
       }
     } else {
-      // A line ends with its newline. The last line of a file may have none: the tool may add
-      // one, or end there, or run into what it prints next.
-      const text = [item.text, ...(item.alts ?? [])].find(text =>
-        output.startsWith(text, pos) && (!item.newline || output[pos + text.length] === '\n'))
-      if (text === undefined) {
-        matched = false
-        break
+      for (let i = 0; i < item.length; i++) {
+        // Every line prints something: past the end of the output, the output departs.
+        if (pos >= output.length) {
+          matched = false
+          break outer
+        }
+        const line = item.at(i)
+        // A line ends with its newline. The last line of a file may have none: the tool may add
+        // one, or end there, or run into what it prints next.
+        const text = [line.text, ...(line.alts ?? [])].find(text =>
+          output.startsWith(text, pos) && (!line.newline || output[pos + text.length] === '\n'))
+        if (text === undefined) {
+          matched = false
+          break outer
+        }
+        const after = pos + text.length
+        // Shown as a line of its own: from the start of an output line to its end.
+        const whole = (pos === 0 || output[pos - 1] === '\n') && (output[after] === '\n' || after === output.length)
+        pos = output[after] === '\n' ? after + 1 : after
+        if (whole && line.from) shown.push(line.from)
       }
-      const after = pos + text.length
-      // Shown as a line of its own: from the start of an output line to its end.
-      const whole = (pos === 0 || output[pos - 1] === '\n') && (output[after] === '\n' || after === output.length)
-      pos = output[after] === '\n' ? after + 1 : after
-      if (whole && item.from) shown.push(item.from)
     }
   }
   if (matched && pos >= output.length) return shown

@@ -9,7 +9,7 @@ import { dirname, join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { createManifest, type Manifest } from '../src/artifacts.ts'
 import { Unconfirmed, type Work } from '../src/core/executor.ts'
-import { CodexReviewer, LIMITS, REASONS, environment, type BillingStatus, type Client, type CodexOptions, type CommandObservation } from '../src/codex.ts'
+import { CodexReviewer, LIMITS, REASONS, environment, interpret, type BillingStatus, type Client, type CodexOptions, type CommandObservation, type Run } from '../src/codex.ts'
 import { Runtime } from '../src/runtime.ts'
 import { answer, goal, mock, probe, project } from './fixtures/project.ts'
 import { accountKey, confirmedReviewer, quotaBilling, type Confirmation } from '../src/codex-billing.ts'
@@ -1096,6 +1096,13 @@ const R_FILES = {
   'src/r3.ts': 'return 10\nreturn 1\n}\n',
   'src/index.ts': 'export const index = 1\n',
   'src/tail.ts': 'return 10\nreturn 1',
+  // Round sixteen: a number without a final newline, a line it can run into, two files alike
+  // and one whose text is what grep -n prints for them.
+  'src/num.txt': '2',
+  'src/hit.txt': 'hit\n',
+  'src/d1.txt': 'index.ts\n',
+  'src/d2.txt': 'index.ts\n',
+  'src/d3.txt': '1:index.ts\n',
 }
 const GAP = R_FILES['src/gap.ts']
 // As `nl -ba` prints it: number right-aligned in six columns, a tab, the line.
@@ -1267,6 +1274,77 @@ test('R1 round fifteen: only commands that name a file of the copy and print it 
   // A failed command keeps the whole lines it printed before the error, nothing after.
   assert.equal(await check('cat src/gap.ts', 'function second() {\n\n  ret', ['src/gap.ts', 2], 1), 'reviewed')
   assert.equal(await check('cat src/gap.ts', 'function second() {\n\n  ret', ['src/gap.ts', 3], 1), REASONS.unread)
+})
+
+// Round sixteen R1d: in a sequence, grep lines and error lines have no known extent, so what
+// one part printed can be credited to another, or to a part that never ran.
+const R16_REFUSED: Record<string, readonly [string, readonly [string, number]]> = {
+  'R1d grep lines that start inside the line before': ['cat src/num.txt; grep -n hit src/hit.txt', ['src/hit.txt', 1]],
+  'R1d the matches of the second grep credited to the first': ['grep -n absent src/d1.txt; grep -n index src/d2.txt', ['src/d1.txt', 1]],
+  'R1d a part skipped by && credited with the next one': ['cat missing && cat src/d1.txt; cat src/d2.txt; cat missing', ['src/d1.txt', 1]],
+  'R1d the text of another file read as grep lines': ['grep -n absent src/d1.txt; cat src/d3.txt; cat missing', ['src/d1.txt', 1]],
+}
+
+test('R1 round sixteen: sequences with grep or errors are no evidence, standalone reads still are', async t => {
+  const f = await setup(t, R_FILES)
+  const sh = await terminal(t, R_FILES)
+  const check = (command: string, cited: readonly [string, number]) => {
+    const [output, code] = sh(command)
+    return outcome(f, stream(shell('c', command, output, code), say('m', 'revise', [cited])))
+  }
+  for (const [name, [command, cited]] of Object.entries(R16_REFUSED)) assert.equal(await check(command, cited), REASONS.unread, name)
+  // The boundary: grep in a pipe, an error in a sequence, a sequence that did not exit 0.
+  for (const [command, cited] of [
+    ['grep -n hit src/hit.txt | head -1', ['src/hit.txt', 1]],
+    ['grep -n index src/d2.txt; cat src/d1.txt', ['src/d1.txt', 1]],
+    ['cat src/d1.txt; cat missing', ['src/d1.txt', 1]],
+  ] as const) assert.equal(await check(command, cited), REASONS.unread, command)
+  assert.equal(await outcome(f, stream(shell('c', 'cat src/d1.txt; cat src/d2.txt', 'index.ts\nindex.ts\n', 1), say('m', 'revise', [['src/d1.txt', 1]]))), REASONS.unread)
+  // Accepted: each grep standalone, the second file of the same pair, full reads in a sequence,
+  // and whole lines before an error in a single cat.
+  for (const [command, cited] of [
+    ['grep -n hit src/hit.txt', ['src/hit.txt', 1]],
+    ['grep -n index src/d2.txt', ['src/d2.txt', 1]],
+    ['grep -n index src/d1.txt', ['src/d1.txt', 1]],
+    ['cat src/d1.txt; cat src/d2.txt', ['src/d1.txt', 1]],
+    ['cat src/d1.txt && nl -ba src/d3.txt', ['src/d3.txt', 1]],
+    ['cat src/d1.txt missing', ['src/d1.txt', 1]],
+    ['nl -ba src/gap.ts | sed -n 1,2p', ['src/gap.ts', 2]],
+  ] as const) assert.equal(await check(command, cited), 'reviewed', command)
+  // Through the engine, the three misreads of the review stop after one call.
+  for (const [name, [command, cited]] of Object.entries(R16_REFUSED).slice(1)) {
+    const [output, code] = sh(command)
+    const { state, ready, calls } = await viaRuntime(t, stream(shell('c', command, output, code), say('m', 'pass', [cited])))
+    assert.deepEqual([state, ready, calls], ['needs_human', false, 1], name)
+  }
+})
+
+// Round sixteen R1e: interpret straight from an event stream, as the review did.
+function judge(files: Record<string, string>, command: string, output: string, cited: readonly [string, number], exit = 0) {
+  const { events } = stream(shell('c', command, output, exit), say('m', 'revise', [cited]))
+  const run: Run = { code: 0, stdout: events.map(event => JSON.stringify(event) + '\n').join(''), stderr: '', aborted: false, timedOut: false, overflow: false, lingering: false }
+  const result = interpret(run, new Map(Object.entries(files)), 'sha256:' + '0'.repeat(64))
+  return result.kind === 'blocked' ? result.reason : result.kind
+}
+
+test('R1 round sixteen: a large file, many operands and unknown names never throw', () => {
+  const report = 'test item\n'.repeat(150_000)
+  const files = { 'report.txt': report, 'src/gap.ts': GAP }
+  // A large file read whole, numbered or in part, and many times over.
+  assert.equal(judge(files, 'cat report.txt', report, ['report.txt', 150_000]), 'reviewed')
+  assert.equal(judge(files, 'nl -ba report.txt | tail -n 1', '150000\ttest item\n', ['report.txt', 150_000]), 'reviewed')
+  assert.equal(judge(files, 'nl -bt report.txt | sed -n 2p', '     2\ttest item\n', ['report.txt', 2]), 'reviewed')
+  assert.equal(judge(files, 'head -n 1 report.txt', 'test item\n', ['report.txt', 1]), 'reviewed')
+  assert.equal(judge(files, 'cat ' + 'report.txt '.repeat(5_000) + 'src/gap.ts | head -n 1', 'test item\n', ['report.txt', 1]), 'reviewed')
+  assert.equal(judge(files, 'head -n 1 report.txt; '.repeat(5_000), 'test item\n'.repeat(5_000), ['report.txt', 1]), 'reviewed')
+  assert.equal(judge(files, 'cat report.txt', report.slice(0, -1) + 'x\n', ['report.txt', 150_000]), REASONS.unread)
+  // Names that are properties of every object are no tools.
+  for (const command of ['constructor report.txt', 'cat report.txt | constructor', 'tostring report.txt', 'cat src/gap.ts | valueof']) {
+    assert.equal(judge(files, command, report, ['report.txt', 1]), REASONS.unread, command)
+  }
+  // More stages than are worked out.
+  assert.equal(judge(files, 'cat src/gap.ts' + ' | cat'.repeat(8), GAP, ['src/gap.ts', 1]), REASONS.unread)
+  assert.equal(judge(files, 'cat src/gap.ts' + ' | cat'.repeat(7), GAP, ['src/gap.ts', 1]), 'reviewed')
 })
 
 test('R2 only well-formed commands completed before the final answer support it', async t => {
