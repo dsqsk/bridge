@@ -77,7 +77,7 @@ export class Evidence {
   constructor(commands: readonly { readonly command: string, readonly output: string, readonly exitCode: number | null }[],
     files: ReadonlyMap<string, Source>, roots: readonly string[] = []) {
     for (const { command, output, exitCode } of commands) {
-      const expected = expect(command, files, roots)
+      const expected = expect(command, files, roots, output.length)
       if (!expected || (!expected.single && exitCode !== 0)) continue
       for (const [path, i] of shownBy(output, expected.items, files, exitCode !== 0)) {
         let set = this.#shown.get(path)
@@ -213,13 +213,17 @@ function parts(command: string, depth = 0): string[][][] | undefined {
 // Pipes longer than this are not worked out.
 const MAX_STAGES = 8
 
+// `nl -bt` numbers are counted line by line; past this many lines the command is not worked out.
+const MAX_COUNTED = 2_000_000
+
 // What the command prints, or undefined if Bridge cannot tell; single when it is one pipeline.
-function expect(command: string, files: ReadonlyMap<string, Source>, roots: readonly string[]): { items: Expected[], single: boolean } | undefined {
+// budget is the length of the output: a line built longer than that cannot be in it.
+function expect(command: string, files: ReadonlyMap<string, Source>, roots: readonly string[], budget: number): { items: Expected[], single: boolean } | undefined {
   const all = parts(command)
   if (!all) return undefined
   const items: Expected[] = []
   for (const pipeline of all) {
-    const part = evaluate(pipeline, files, roots)
+    const part = evaluate(pipeline, files, roots, budget)
     if (!part) return undefined
     // grep lines and error lines have no length known in advance: in a sequence they could be
     // credited with what another part printed, or stand for a part that never ran.
@@ -293,8 +297,9 @@ function read(path: string, source: Source): Lines {
 }
 
 // Files read one after another, as cat prints them: a last line without a newline runs into
-// the next file's first line, and that line shows neither.
-function concat(streams: readonly Lines[]): Lines {
+// the next file's first line, and that line shows neither. Undefined once such a line would
+// be longer than budget: it could not be in the output, and is not built.
+function concat(streams: readonly Lines[], budget: number): Lines | undefined {
   if (streams.length === 1) return streams[0]!
   const pieces: Lines[] = []
   let carry: Line | undefined
@@ -303,6 +308,7 @@ function concat(streams: readonly Lines[]): Lines {
     let start = 0
     if (carry) {
       const first = stream.at(0)
+      if (carry.text.length + first.text.length > budget) return undefined
       const merged: Line = { text: carry.text + first.text, newline: first.newline }
       carry = undefined
       start = 1
@@ -326,12 +332,12 @@ function concat(streams: readonly Lines[]): Lines {
 
 // How a tool changes the lines it reads, and how many file operands it takes.
 interface Tool {
-  readonly transform: (lines: Lines) => Lines
+  readonly transform: (lines: Lines) => Lines | undefined
   readonly operands: readonly string[]
   readonly most: number
 }
 
-function evaluate(pipeline: readonly string[][], files: ReadonlyMap<string, Source>, roots: readonly string[]): Expected[] | undefined {
+function evaluate(pipeline: readonly string[][], files: ReadonlyMap<string, Source>, roots: readonly string[], budget: number): Expected[] | undefined {
   const [first, ...rest] = pipeline
   const name = program(first![0])
   const args = first!.slice(1)
@@ -356,13 +362,14 @@ function evaluate(pipeline: readonly string[][], files: ReadonlyMap<string, Sour
     if (rest.length || (tool.operands.length > 1 && name !== 'cat')) return undefined
     return read_
   }
-  let lines = tool.transform(concat(read_ as Lines[]))
+  const joined = concat(read_ as Lines[], budget)
+  let lines = joined && tool.transform(joined)
   for (const stage of rest) {
     const next = toolOf(program(stage[0]))?.(stage.slice(1))
-    if (!next || next.operands.length) return undefined
+    if (!lines || !next || next.operands.length) return undefined
     lines = next.transform(lines)
   }
-  return [lines]
+  return lines && [lines]
 }
 
 // Options and operands, with `--` ending the options. A lone `-` (standard input) is refused.
@@ -389,13 +396,14 @@ const count = (text: string | undefined) => text !== undefined && /^\d+$/.test(t
 // `nl` and `cat -n` print a line number right-aligned in six columns and a tab. `nl -bt`
 // leaves blank lines unnumbered: six spaces and a tab (BSD) or seven spaces (GNU).
 function numbered(all: boolean) {
-  return (lines: Lines): Lines => {
-    // With -bt a number counts the lines with text up to it, worked out as far as asked.
-    const numbers = all ? undefined : new Uint32Array(lines.length)
-    let filled = 0
+  return (lines: Lines): Lines | undefined => {
+    // With -bt a number counts the lines with text up to it, worked out and kept only as far as
+    // asked, and not at all past MAX_COUNTED lines.
+    if (!all && lines.length > MAX_COUNTED) return undefined
+    const numbers: number[] = []
     const number = (i: number) => {
-      if (!numbers) return i + 1
-      for (; filled <= i; filled++) numbers[filled] = (filled ? numbers[filled - 1]! : 0) + (lines.at(filled).text === '' ? 0 : 1)
+      if (all) return i + 1
+      for (let at = numbers.length; at <= i; at++) numbers.push((at ? numbers[at - 1]! : 0) + (lines.at(at).text === '' ? 0 : 1))
       return numbers[i]!
     }
     return {

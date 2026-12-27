@@ -1347,6 +1347,22 @@ test('R1 round sixteen: a large file, many operands and unknown names never thro
   assert.equal(judge(files, 'cat src/gap.ts' + ' | cat'.repeat(7), GAP, ['src/gap.ts', 1]), 'reviewed')
 })
 
+test('R1e round eighteen: repeated operands never build more than the output or the counting cap', () => {
+  const nolf = 'x'.repeat(1_000_000)
+  const files = { 'nolf.txt': nolf, 'k.txt': 'k\n'.repeat(1000), 'src/gap.ts': GAP }
+  // Files without a final newline run together; a line longer than the output is not built
+  // (before round nineteen the first one threw RangeError: Invalid string length).
+  assert.equal(judge(files, 'cat ' + 'nolf.txt '.repeat(540) + '| head -n 0', '', ['nolf.txt', 1]), REASONS.unread)
+  assert.equal(judge(files, 'cat nolf.txt nolf.txt src/gap.ts | tail -n +2', GAP.split('\n').slice(1).join('\n'), ['src/gap.ts', 2]), REASONS.unread)
+  // Within the output length the joined line is still worked out.
+  assert.equal(judge(files, 'cat nolf.txt src/gap.ts', nolf + GAP, ['src/gap.ts', 2]), 'reviewed')
+  // nl -bt counts no further than asked, and not at all past two million lines.
+  const first = '     1\tk\n'
+  assert.equal(judge(files, 'cat ' + 'k.txt '.repeat(2000) + '| nl -bt | head -n 1', first, ['k.txt', 1]), 'reviewed')
+  assert.equal(judge(files, 'cat ' + 'k.txt '.repeat(2001) + '| nl -bt | head -n 1', first, ['k.txt', 1]), REASONS.unread)
+  assert.equal(judge(files, 'cat ' + 'k.txt '.repeat(2001) + '| nl -ba | head -n 1', first, ['k.txt', 1]), 'reviewed')
+})
+
 test('R2 only well-formed commands completed before the final answer support it', async t => {
   const f = await setup(t, R_FILES)
   const read = shell('c', 'nl -ba src/gap.ts', nl(GAP))
