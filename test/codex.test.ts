@@ -1,6 +1,7 @@
 import test, { type TestContext } from 'node:test'
 import assert from 'node:assert/strict'
 import { chmod, copyFile, mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from 'node:fs/promises'
+import { spawnSync } from 'node:child_process'
 import { writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { DatabaseSync } from 'node:sqlite'
@@ -8,7 +9,7 @@ import { dirname, join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { createManifest, type Manifest } from '../src/artifacts.ts'
 import { Unconfirmed, type Work } from '../src/core/executor.ts'
-import { CodexReviewer, LIMITS, REASONS, environment, type BillingStatus, type Client, type CodexOptions, type CommandObservation } from '../src/codex.ts'
+import { CodexReviewer, LIMITS, REASONS, environment, interpret, type BillingStatus, type Client, type CodexOptions, type CommandObservation, type Run } from '../src/codex.ts'
 import { Runtime } from '../src/runtime.ts'
 import { answer, goal, mock, probe, project } from './fixtures/project.ts'
 import { accountKey, confirmedReviewer, quotaBilling, type Confirmation } from '../src/codex-billing.ts'
@@ -475,7 +476,8 @@ test('event stream must be complete and in order', async t => {
   const done = { type: 'turn.completed', usage: {} }
   const broken = { type: 'item.completed', item: { id: 'm2', type: 'agent_message' } }
   const corrupt = { type: 'item.completed', item: { id: 'm2', type: 'agent_message', text: '{"verdict":"pass",' } }
-  const read = { type: 'item.completed', item: { id: 'c', type: 'command_execution', command: 'cat src/a.ts', exit_code: 0, status: 'completed', aggregated_output: 'export const rows = []\n' } }
+  // Round fifteen: the command that prints just this line (cat would print the whole file).
+  const read = { type: 'item.completed', item: { id: 'c', type: 'command_execution', command: "sed -n '2p' src/a.ts", exit_code: 0, status: 'completed', aggregated_output: 'export const rows = []\n' } }
   // The complete stream is accepted.
   await f.scenario({ mode: 'events', events: [thread, turn, read, answer, done] })
   assert.equal((await f.reviewer().run(f.work(), live())).kind, 'reviewed')
@@ -685,7 +687,7 @@ test('an answer that started but never completed blocks the review', async t => 
     ({ type: 'item.completed', item: { id, type: 'agent_message', text: JSON.stringify({ ...PASS, verdict }) } })
   const start = (id: string, type = 'agent_message') => ({ type: 'item.started', item: { id, type } })
   const update = (id: string) => ({ type: 'item.updated', item: { id, type: 'agent_message', text: '{"verd' } })
-  const read = { type: 'item.completed', item: { id: 'c0', type: 'command_execution', command: 'cat src/a.ts', status: 'completed', exit_code: 0, aggregated_output: 'export const rows = []\n' } }
+  const read = { type: 'item.completed', item: { id: 'c0', type: 'command_execution', command: "sed -n '2p' src/a.ts", status: 'completed', exit_code: 0, aggregated_output: 'export const rows = []\n' } }
   const accepted: Record<string, object[]> = {
     'started then completed': [thread, turn, read, start('m1'), update('m1'), message('m1'), done],
     'two answers, both complete': [thread, turn, read, message('m1', 'revise'), start('m2'), message('m2'), done],
@@ -1018,12 +1020,14 @@ test('L2 no verdict counts when the client ran no command, whatever the answer c
 })
 
 test('L2 every cited line must have been shown by a command', async t => {
-  const f = await setup(t, { 'b.ts': 'function second() {\n\n  return 2\n}\n', 'blank.txt': '\n\n' })
+  // Round fifteen: c.ts holds what used to be an output of no known file.
+  const f = await setup(t, { 'b.ts': 'function second() {\n\n  return 2\n}\n', 'blank.txt': '\n\n', 'c.ts': 'if (x) {\n}\n' })
   const thread = { type: 'thread.started', thread_id: 't' }
   const turn = { type: 'turn.started' }
-  const run = async (outputs: readonly (readonly [number, string])[], cited: readonly (readonly [string, number])[]) => {
-    const commands = outputs.map(([exit_code, aggregated_output], i) => ({ type: 'item.completed',
-      item: { id: 'c' + i, type: 'command_execution', command: "/bin/zsh -lc 'some command'", exit_code, status: exit_code ? 'failed' : 'completed', aggregated_output } }))
+  // Round fifteen: each output comes with the real command that prints it, no longer 'some command'.
+  const run = async (outputs: readonly (readonly [number, string, string])[], cited: readonly (readonly [string, number])[]) => {
+    const commands = outputs.map(([exit_code, aggregated_output, command], i) => ({ type: 'item.completed',
+      item: { id: 'c' + i, type: 'command_execution', command: "/bin/zsh -lc '" + command + "'", exit_code, status: exit_code ? 'failed' : 'completed', aggregated_output } }))
     const text = JSON.stringify({ verdict: 'revise', findings: cited.map(([path, line]) => ({ path, line, note: 'x' })) })
     await f.scenario({ mode: 'events', events: [thread, turn, ...commands, { type: 'item.completed', item: { id: 'm', type: 'agent_message', text } }, { type: 'turn.completed', usage: {} }] })
     const result = await f.reviewer().run(f.work(), live())
@@ -1032,19 +1036,22 @@ test('L2 every cited line must have been shown by a command', async t => {
   const a = 'export const header = true\nexport const rows = []\n'
   const b = 'function second() {\n\n  return 2\n}\n'
   // Accepted: numbered lines, a part of the file, and content from a command that then failed elsewhere.
-  assert.equal(await run([[0, '     2\texport const rows = []\n']], [['src/a.ts', 2]]), 'reviewed')
-  assert.equal(await run([[1, a + 'cat: gone.ts: No such file or directory\n']], [['src/a.ts', 1]]), 'reviewed')
-  assert.equal(await run([[0, a], [0, b]], [['src/a.ts', 2], ['b.ts', 4], ['b.ts', 2]]), 'reviewed')
-  assert.equal(await run([[0, '\n\n']], [['blank.txt', 1]]), 'reviewed')
+  assert.equal(await run([[0, '     2\texport const rows = []\n', "nl -ba src/a.ts | sed -n 2p"]], [['src/a.ts', 2]]), 'reviewed')
+  assert.equal(await run([[1, a + 'cat: gone.ts: No such file or directory\n', 'cat src/a.ts gone.ts']], [['src/a.ts', 1]]), 'reviewed')
+  assert.equal(await run([[0, a, 'cat src/a.ts'], [0, b, 'cat b.ts']], [['src/a.ts', 2], ['b.ts', 4], ['b.ts', 2]]), 'reviewed')
+  assert.equal(await run([[0, '\n\n', 'cat blank.txt']], [['blank.txt', 1]]), 'reviewed')
   // Refused: a refusal, only the names, another file, another part, or one of two files.
-  assert.equal(await run([[1, 'cat: src/a.ts: Operation not permitted\n']], [['src/a.ts', 2]]), REASONS.unread)
-  assert.equal(await run([[0, 'README.md\nb.ts\nsrc/a.ts\n']], [['src/a.ts', 2]]), REASONS.unread)
-  assert.equal(await run([[0, b]], [['src/a.ts', 2]]), REASONS.unread)
-  assert.equal(await run([[0, 'export const header = true\n']], [['src/a.ts', 2]]), REASONS.unread)
-  assert.equal(await run([[0, a]], [['src/a.ts', 2], ['b.ts', 3]]), REASONS.unread)
-  // A bracket or a blank line is everywhere: something telling of the same file must be there too.
-  assert.equal(await run([[0, 'if (x) {\n}\n']], [['b.ts', 4]]), REASONS.unread)
-  assert.equal(await run([[0, a]], [['b.ts', 2]]), REASONS.unread)
+  assert.equal(await run([[1, 'cat: src/a.ts: Operation not permitted\n', 'cat src/a.ts']], [['src/a.ts', 2]]), REASONS.unread)
+  assert.equal(await run([[0, 'README.md\nb.ts\nsrc/a.ts\n', 'ls README.md b.ts src/a.ts']], [['src/a.ts', 2]]), REASONS.unread)
+  assert.equal(await run([[0, b, 'cat b.ts']], [['src/a.ts', 2]]), REASONS.unread)
+  assert.equal(await run([[0, 'export const header = true\n', 'head -n 1 src/a.ts']], [['src/a.ts', 2]]), REASONS.unread)
+  assert.equal(await run([[0, a, 'cat src/a.ts']], [['src/a.ts', 2], ['b.ts', 3]]), REASONS.unread)
+  // A bracket or a blank line is everywhere: one shown for another file does not stand for this one.
+  assert.equal(await run([[0, 'if (x) {\n}\n', 'cat c.ts']], [['b.ts', 4]]), REASONS.unread)
+  assert.equal(await run([[0, a, 'cat src/a.ts']], [['b.ts', 2]]), REASONS.unread)
+  // Round fifteen: the same outputs credited to a command that does not print them.
+  assert.equal(await run([[0, 'if (x) {\n}\n', 'cat b.ts']], [['b.ts', 4]]), REASONS.unread)
+  assert.equal(await run([[0, 'export const header = true\n', 'cat src/a.ts']], [['src/a.ts', 1]]), REASONS.unread)
 })
 
 test('L2 through the engine: a pass without reading never reaches ready', async t => {
@@ -1080,6 +1087,22 @@ const R_FILES = {
   'src/other.ts': 'const other = 1\n\n',
   // Round eleven: a file of a single empty line.
   'src/blank.txt': '\n',
+  // Round fourteen: text that looks like numbered output, a line cut short, and a name that a
+  // directory listing prints. tail.ts has no final newline.
+  'src/paths.txt': '2\tindex.ts\nindex.ts\n',
+  'src/long.tsv': '     3\t  return 2\n',
+  'src/blank.tsv': '     1\tfunction second() {\n     2\t\n',
+  'src/zero.tsv': '0001\tconst other = 1\n0002\t\n',
+  'src/r3.ts': 'return 10\nreturn 1\n}\n',
+  'src/index.ts': 'export const index = 1\n',
+  'src/tail.ts': 'return 10\nreturn 1',
+  // Round sixteen: a number without a final newline, a line it can run into, two files alike
+  // and one whose text is what grep -n prints for them.
+  'src/num.txt': '2',
+  'src/hit.txt': 'hit\n',
+  'src/d1.txt': 'index.ts\n',
+  'src/d2.txt': 'index.ts\n',
+  'src/d3.txt': '1:index.ts\n',
 }
 const GAP = R_FILES['src/gap.ts']
 // As `nl -ba` prints it: number right-aligned in six columns, a tab, the line.
@@ -1093,34 +1116,251 @@ async function outcome(f: Fixture, scenario: object, observe?: (c: CommandObserv
 
 test('R1 a cited line must be a whole output line, at its number when numbered', async t => {
   const f = await setup(t, R_FILES)
-  const check = (output: string, cited: readonly [string, number], exit = 0) =>
-    outcome(f, stream(shell('c', "/bin/zsh -lc 'x'", output, exit), say('m', 'revise', [cited])))
+  // Round fifteen: every output comes with the real command that prints it (it was "/bin/zsh -lc 'x'").
+  const check = (command: string, output: string, cited: readonly [string, number], exit = 0) =>
+    outcome(f, stream(shell('c', "/bin/zsh -lc '" + command + "'", output, exit), say('m', 'revise', [cited])))
   // Accepted: the file as cat and as `nl -ba` print it, a numbered excerpt, a part with the
   // telling line below, a file of blanks printed whole, and content before an error.
-  assert.equal(await check(GAP, ['src/gap.ts', 2]), 'reviewed')
-  assert.equal(await check(nl(GAP), ['src/gap.ts', 2]), 'reviewed')
-  assert.equal(await check(nl('  return 2\n}\n', 3), ['src/gap.ts', 4]), 'reviewed')
-  assert.equal(await check(nl('function second() {\n\n'), ['src/gap.ts', 2]), 'reviewed')
-  assert.equal(await check('\n  return 2\n', ['src/gap.ts', 2]), 'reviewed')
-  assert.equal(await check('   \n\t\n', ['src/space.txt', 2]), 'reviewed')
-  assert.equal(await check(nl('   \n\t\n'), ['src/space.txt', 1]), 'reviewed')
-  assert.equal(await check('return 10\nreturn 1\ncat: gone.ts: No such file or directory\n', ['src/r.ts', 2], 1), 'reviewed')
+  assert.equal(await check('cat src/gap.ts', GAP, ['src/gap.ts', 2]), 'reviewed')
+  assert.equal(await check('nl -ba src/gap.ts', nl(GAP), ['src/gap.ts', 2]), 'reviewed')
+  assert.equal(await check('nl -ba src/gap.ts | sed -n 3,4p', nl('  return 2\n}\n', 3), ['src/gap.ts', 4]), 'reviewed')
+  assert.equal(await check('cat -n src/gap.ts | head -n 2', nl('function second() {\n\n'), ['src/gap.ts', 2]), 'reviewed')
+  assert.equal(await check('sed -n 2,3p src/gap.ts', '\n  return 2\n', ['src/gap.ts', 2]), 'reviewed')
+  assert.equal(await check('cat src/space.txt', '   \n\t\n', ['src/space.txt', 2]), 'reviewed')
+  assert.equal(await check('nl -ba src/space.txt', nl('   \n\t\n'), ['src/space.txt', 1]), 'reviewed')
+  assert.equal(await check('cat src/r.ts gone.ts', 'return 10\nreturn 1\ncat: gone.ts: No such file or directory\n', ['src/r.ts', 2], 1), 'reviewed')
   // Refused: part of a longer line, part of a name, another number, trimmed, a numbered blank
   // of another file, blanks only partly, an error between, and the next blank line of a first line.
-  assert.equal(await check('return 10\n', ['src/r.ts', 2]), REASONS.unread)
-  assert.equal(await check('index.tsx\n', ['src/list.txt', 1]), REASONS.unread)
-  assert.equal(await check('     5\treturn 1\n', ['src/r.ts', 2]), REASONS.unread)
-  assert.equal(await check('return 2\n', ['src/gap.ts', 3]), REASONS.unread)
-  assert.equal(await check(nl(R_FILES['src/other.ts']), ['src/gap.ts', 2]), REASONS.unread)
-  assert.equal(await check('   \n', ['src/space.txt', 1]), REASONS.unread)
-  assert.equal(await check('function second() {\ncat: x: Operation not permitted\n\n', ['src/gap.ts', 2]), REASONS.unread)
-  assert.equal(await check('function second() {\n', ['src/gap.ts', 2]), REASONS.unread)
-  assert.equal(await check('cat: src/space.txt: Operation not permitted\n', ['src/space.txt', 1], 1), REASONS.unread)
-  assert.equal(await check('', ['src/space.txt', 2]), REASONS.unread)
+  assert.equal(await check('head -n 1 src/r.ts', 'return 10\n', ['src/r.ts', 2]), REASONS.unread)
+  assert.equal(await check('echo index.tsx', 'index.tsx\n', ['src/list.txt', 1]), REASONS.unread)
+  assert.equal(await check('nl -ba -v 4 src/r.ts | sed -n 2p', '     5\treturn 1\n', ['src/r.ts', 2]), REASONS.unread)
+  assert.equal(await check('nl -ba src/r.ts | sed -n 2p', '     5\treturn 1\n', ['src/r.ts', 2]), REASONS.unread)
+  assert.equal(await check('sed -n 3p src/gap.ts | tr -d " "', 'return2\n', ['src/gap.ts', 3]), REASONS.unread)
+  assert.equal(await check('sed -n 3p src/gap.ts', 'return 2\n', ['src/gap.ts', 3]), REASONS.unread)
+  assert.equal(await check('nl -ba src/other.ts', nl(R_FILES['src/other.ts']), ['src/gap.ts', 2]), REASONS.unread)
+  assert.equal(await check('grep -v x src/space.txt | head -n 1', '   \n', ['src/space.txt', 1]), REASONS.unread)
+  assert.equal(await check('cat src/space.txt', '   \n', ['src/space.txt', 1]), REASONS.unread)
+  assert.equal(await check('head -n 1 src/gap.ts; cat x; cat src/blank.txt', 'function second() {\ncat: x: No such file or directory\n\n', ['src/gap.ts', 2]), REASONS.unread)
+  assert.equal(await check('head -n 1 src/gap.ts', 'function second() {\n', ['src/gap.ts', 2]), REASONS.unread)
+  assert.equal(await check('cat src/space.txt', 'cat: src/space.txt: Operation not permitted\n', ['src/space.txt', 1], 1), REASONS.unread)
+  assert.equal(await check('true', '', ['src/space.txt', 2]), REASONS.unread)
   // Round eleven: no output is not a file of one empty line; that line printed, or numbered, is.
-  assert.equal(await check('', ['src/blank.txt', 1]), REASONS.unread)
-  assert.equal(await check('\n', ['src/blank.txt', 1]), 'reviewed')
-  assert.equal(await check(nl('\n'), ['src/blank.txt', 1]), 'reviewed')
+  assert.equal(await check('true', '', ['src/blank.txt', 1]), REASONS.unread)
+  assert.equal(await check('cat src/blank.txt', '\n', ['src/blank.txt', 1]), 'reviewed')
+  assert.equal(await check('nl -ba src/blank.txt', nl('\n'), ['src/blank.txt', 1]), 'reviewed')
+})
+
+// Round fourteen and fifteen: runs commands as a reviewer would, on a copy of the files, and
+// returns what they print, stdout and stderr together, with the exit code. Only system tools.
+async function terminal(t: TestContext, files: Record<string, string>) {
+  const dir = await realpath(await mkdtemp(join(tmpdir(), 'bridge-b06-sh-')))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  for (const [path, body] of Object.entries(files)) {
+    await mkdir(dirname(join(dir, path)), { recursive: true })
+    await writeFile(join(dir, path), body)
+  }
+  return (command: string): readonly [string, number] => {
+    const run = spawnSync('/bin/sh', ['-c', '{ ' + command + '\n} 2>&1'], { cwd: dir, encoding: 'utf8', env: { PATH: '/usr/bin:/bin', LC_ALL: 'C' } })
+    return [run.stdout, run.status ?? -1]
+  }
+}
+
+// The misleading reads of round fourteen, as their real commands print them, and the cited line.
+const R14_REFUSED: Record<string, readonly [string, readonly [string, number]]> = {
+  'R1a only the first line, whose text starts with a number and a tab': ['head -1 src/paths.txt', ['src/paths.txt', 2]],
+  'R1a a TSV row that looks like a numbered long line of another file': ['cat src/long.tsv', ['src/gap.ts', 3]],
+  'R1a TSV rows that look like a numbered blank line of another file': ['cat src/blank.tsv', ['src/gap.ts', 2]],
+  'R1a zero-padded TSV numbers': ['cat src/zero.tsv', ['src/other.ts', 2]],
+  'R1b the first bytes, a prefix of a longer line': ['head -c 8 src/r3.ts', ['src/r3.ts', 2]],
+  'R1b the same without the bracket line': ['head -c 8 src/r.ts', ['src/r.ts', 2]],
+  'R1c a directory listing': ['ls src', ['src/list.txt', 1]],
+}
+
+test('R1 round fourteen: numbers in the text, cut lines and listings never stand for a read line', async t => {
+  const f = await setup(t, R_FILES)
+  const sh = await terminal(t, R_FILES)
+  const check = (command: string, cited: readonly [string, number], wrap = (c: string) => c) => {
+    const [output, code] = sh(command)
+    return outcome(f, stream(shell('c', wrap(command), output, code), say('m', 'revise', [cited])))
+  }
+  for (const [name, [command, cited]] of Object.entries(R14_REFUSED)) {
+    assert.equal(await check(command, cited), REASONS.unread, name)
+  }
+  // The same misreadings by other means: another excerpt or pipe, an absolute program, a cut,
+  // other listings and a directory given to cat.
+  const refused: Array<readonly [string, readonly [string, number]]> = [
+    ['sed -n 1p src/paths.txt', ['src/paths.txt', 2]],
+    ['cat src/paths.txt | head -n 1', ['src/paths.txt', 2]],
+    ['cat src/long.tsv src/blank.tsv', ['src/gap.ts', 2]],
+    ['/usr/bin/head -c 18 src/r3.ts', ['src/r3.ts', 2]],
+    ['cut -c 1-8 src/r3.ts', ['src/r3.ts', 2]],
+    ['head -c 8 src/r3.ts; echo', ['src/r3.ts', 2]],
+    ['ls -1 src', ['src/list.txt', 1]],
+    ['find src -name index.ts -exec basename {} ";"', ['src/list.txt', 1]],
+    ['cat src', ['src/list.txt', 1]],
+  ]
+  for (const [command, cited] of refused) assert.equal(await check(command, cited), REASONS.unread, command)
+  // Output credited to a command that would print more, or to another file, does not count either.
+  for (const [command, output, cited] of [
+    ['cat src/r3.ts', 'return 1', ['src/r3.ts', 2]],
+    ['cat src/r3.ts', 'return 10\nreturn 1\n', ['src/r3.ts', 2]],
+    ['nl -ba src/list.txt', '     1\tindex.ts\n', ['src/paths.txt', 2]],
+    ['cat src/paths.txt', '2\tindex.ts\n', ['src/paths.txt', 2]],
+  ] as const) {
+    assert.equal(await outcome(f, stream(shell('c', command, output), say('m', 'revise', [cited]))), REASONS.unread, command + ' ' + JSON.stringify(output))
+  }
+  // Accepted: the same files read for what they are, verbatim, numbered, in part, without a final
+  // newline, through shell wrappers and absolute programs, with grep -n, and before an error.
+  const accepted: Array<readonly [string, readonly [string, number], ((c: string) => string)?]> = [
+    ['head -1 src/paths.txt', ['src/paths.txt', 1]],
+    ['cat src/paths.txt', ['src/paths.txt', 2]],
+    ['cat src/long.tsv', ['src/long.tsv', 1]],
+    ['cat src/zero.tsv', ['src/zero.tsv', 2]],
+    ['nl -ba src/zero.tsv', ['src/zero.tsv', 2]],
+    ['cat -n src/blank.tsv', ['src/blank.tsv', 2]],
+    ['head -n 2 src/r3.ts', ['src/r3.ts', 2]],
+    ['tail -n 2 src/r3.ts', ['src/r3.ts', 3]],
+    ['cat src/tail.ts', ['src/tail.ts', 2]],
+    ['nl -ba src/tail.ts', ['src/tail.ts', 2]],
+    ['sed -n 2p src/tail.ts', ['src/tail.ts', 2]],
+    ['tail -n 1 src/tail.ts', ['src/tail.ts', 2]],
+    ['cat src/r3.ts src/tail.ts', ['src/tail.ts', 2]],
+    ['cat src/list.txt', ['src/list.txt', 1]],
+    ['cat src/blank.txt', ['src/blank.txt', 1]],
+    ['nl -ba src/gap.ts | sed -n 1,2p', ['src/gap.ts', 2]],
+    ['sed -n 2,4p src/gap.ts | nl -ba', ['src/gap.ts', 4]],
+    ['nl src/gap.ts', ['src/gap.ts', 2]],
+    ['grep -n return src/r3.ts', ['src/r3.ts', 2]],
+    ['grep -n "^$" src/gap.ts', ['src/gap.ts', 2]],
+    ['cat src/r3.ts gone.ts', ['src/r3.ts', 3]],
+    ['echo "== src/gap.ts" && nl -ba src/gap.ts', ['src/gap.ts', 3]],
+    ['/bin/cat src/tail.ts', ['src/tail.ts', 2]],
+    ['/usr/bin/sed -n 2p src/r3.ts', ['src/r3.ts', 2]],
+    ['cat ./src/list.txt', ['src/list.txt', 1]],
+    ['nl -ba src/gap.ts', ['src/gap.ts', 2], c => "/bin/zsh -lc '" + c + "'"],
+    ['nl -ba src/gap.ts', ['src/gap.ts', 2], c => "bash -lc '" + c + "'"],
+    ['sed -n 2,3p src/gap.ts', ['src/gap.ts', 2], c => '/bin/sh -c "' + c + '"'],
+    ['grep -n return src/r3.ts', ['src/r3.ts', 2], c => "/bin/bash -c '" + c + "'"],
+  ]
+  for (const [command, cited, wrap] of accepted) assert.equal(await check(command, cited, wrap), 'reviewed', command)
+})
+
+test('R1 round fifteen: only commands that name a file of the copy and print it whole are evidence', async t => {
+  const f = await setup(t, R_FILES)
+  const check = (command: string, output: string, cited: readonly [string, number], exit = 0) =>
+    outcome(f, stream(shell('c', command, output, exit), say('m', 'revise', [cited])))
+  // The private copy by its absolute path; the fake client puts it where {cwd} stands.
+  assert.equal(await check('nl -ba {cwd}/src/gap.ts', nl(GAP), ['src/gap.ts', 2]), 'reviewed')
+  assert.equal(await check('nl -ba src/../src/gap.ts', nl(GAP), ['src/gap.ts', 2]), 'reviewed')
+  // Not evidence: another directory, the outside of the copy, a program not on the system path,
+  // shell expansion, a redirect, a change of directory, a wrapper with extra words, and output
+  // beyond what the command prints.
+  const refused: Array<readonly [string, string]> = [
+    ['nl -ba {cwd}/../other/src/gap.ts', nl(GAP)],
+    ['./nl -ba src/gap.ts', nl(GAP)],
+    ['/tmp/bin/nl -ba src/gap.ts', nl(GAP)],
+    ['nl -ba src/g*.ts', nl(GAP)],
+    ['nl -ba "$F"', nl(GAP)],
+    ['nl -ba src/gap.ts > /dev/null; cat src/gap.ts', GAP + GAP],
+    ['cd src && nl -ba gap.ts', nl(GAP)],
+    ["bash -lc 'nl -ba src/gap.ts' extra", nl(GAP)],
+    ['bash script.sh src/gap.ts', nl(GAP)],
+    ['nl -ba src/gap.ts', nl(GAP) + 'one more\n'],
+    ['nl -ba src/gap.ts', 'one more\n' + nl(GAP)],
+    ['nl -ba src/gap.ts || true', nl(GAP)],
+    ['cat < src/gap.ts', GAP],
+  ]
+  for (const [command, output] of refused) assert.equal(await check(command, output, ['src/gap.ts', 2]), REASONS.unread, command)
+  // A failed command keeps the whole lines it printed before the error, nothing after.
+  assert.equal(await check('cat src/gap.ts', 'function second() {\n\n  ret', ['src/gap.ts', 2], 1), 'reviewed')
+  assert.equal(await check('cat src/gap.ts', 'function second() {\n\n  ret', ['src/gap.ts', 3], 1), REASONS.unread)
+})
+
+// Round sixteen R1d: in a sequence, grep lines and error lines have no known extent, so what
+// one part printed can be credited to another, or to a part that never ran.
+const R16_REFUSED: Record<string, readonly [string, readonly [string, number]]> = {
+  'R1d grep lines that start inside the line before': ['cat src/num.txt; grep -n hit src/hit.txt', ['src/hit.txt', 1]],
+  'R1d the matches of the second grep credited to the first': ['grep -n absent src/d1.txt; grep -n index src/d2.txt', ['src/d1.txt', 1]],
+  'R1d a part skipped by && credited with the next one': ['cat missing && cat src/d1.txt; cat src/d2.txt; cat missing', ['src/d1.txt', 1]],
+  'R1d the text of another file read as grep lines': ['grep -n absent src/d1.txt; cat src/d3.txt; cat missing', ['src/d1.txt', 1]],
+}
+
+test('R1 round sixteen: sequences with grep or errors are no evidence, standalone reads still are', async t => {
+  const f = await setup(t, R_FILES)
+  const sh = await terminal(t, R_FILES)
+  const check = (command: string, cited: readonly [string, number]) => {
+    const [output, code] = sh(command)
+    return outcome(f, stream(shell('c', command, output, code), say('m', 'revise', [cited])))
+  }
+  for (const [name, [command, cited]] of Object.entries(R16_REFUSED)) assert.equal(await check(command, cited), REASONS.unread, name)
+  // The boundary: grep in a pipe, an error in a sequence, a sequence that did not exit 0.
+  for (const [command, cited] of [
+    ['grep -n hit src/hit.txt | head -1', ['src/hit.txt', 1]],
+    ['grep -n index src/d2.txt; cat src/d1.txt', ['src/d1.txt', 1]],
+    ['cat src/d1.txt; cat missing', ['src/d1.txt', 1]],
+  ] as const) assert.equal(await check(command, cited), REASONS.unread, command)
+  assert.equal(await outcome(f, stream(shell('c', 'cat src/d1.txt; cat src/d2.txt', 'index.ts\nindex.ts\n', 1), say('m', 'revise', [['src/d1.txt', 1]]))), REASONS.unread)
+  // Accepted: each grep standalone, the second file of the same pair, full reads in a sequence,
+  // and whole lines before an error in a single cat.
+  for (const [command, cited] of [
+    ['grep -n hit src/hit.txt', ['src/hit.txt', 1]],
+    ['grep -n index src/d2.txt', ['src/d2.txt', 1]],
+    ['grep -n index src/d1.txt', ['src/d1.txt', 1]],
+    ['cat src/d1.txt; cat src/d2.txt', ['src/d1.txt', 1]],
+    ['cat src/d1.txt && nl -ba src/d3.txt', ['src/d3.txt', 1]],
+    ['cat src/d1.txt missing', ['src/d1.txt', 1]],
+    ['nl -ba src/gap.ts | sed -n 1,2p', ['src/gap.ts', 2]],
+  ] as const) assert.equal(await check(command, cited), 'reviewed', command)
+  // Through the engine, the three misreads of the review stop after one call.
+  for (const [name, [command, cited]] of Object.entries(R16_REFUSED).slice(1)) {
+    const [output, code] = sh(command)
+    const { state, ready, calls } = await viaRuntime(t, stream(shell('c', command, output, code), say('m', 'pass', [cited])))
+    assert.deepEqual([state, ready, calls], ['needs_human', false, 1], name)
+  }
+})
+
+// Round sixteen R1e: interpret straight from an event stream, as the review did.
+function judge(files: Record<string, string>, command: string, output: string, cited: readonly [string, number], exit = 0) {
+  const { events } = stream(shell('c', command, output, exit), say('m', 'revise', [cited]))
+  const run: Run = { code: 0, stdout: events.map(event => JSON.stringify(event) + '\n').join(''), stderr: '', aborted: false, timedOut: false, overflow: false, lingering: false }
+  const result = interpret(run, new Map(Object.entries(files)), 'sha256:' + '0'.repeat(64))
+  return result.kind === 'blocked' ? result.reason : result.kind
+}
+
+test('R1 round sixteen: a large file, many operands and unknown names never throw', () => {
+  const report = 'test item\n'.repeat(150_000)
+  const files = { 'report.txt': report, 'src/gap.ts': GAP }
+  // A large file read whole, numbered or in part, and many times over.
+  assert.equal(judge(files, 'cat report.txt', report, ['report.txt', 150_000]), 'reviewed')
+  assert.equal(judge(files, 'nl -ba report.txt | tail -n 1', '150000\ttest item\n', ['report.txt', 150_000]), 'reviewed')
+  assert.equal(judge(files, 'nl -bt report.txt | sed -n 2p', '     2\ttest item\n', ['report.txt', 2]), 'reviewed')
+  assert.equal(judge(files, 'head -n 1 report.txt', 'test item\n', ['report.txt', 1]), 'reviewed')
+  assert.equal(judge(files, 'cat ' + 'report.txt '.repeat(5_000) + 'src/gap.ts | head -n 1', 'test item\n', ['report.txt', 1]), 'reviewed')
+  assert.equal(judge(files, 'head -n 1 report.txt; '.repeat(5_000), 'test item\n'.repeat(5_000), ['report.txt', 1]), 'reviewed')
+  assert.equal(judge(files, 'cat report.txt', report.slice(0, -1) + 'x\n', ['report.txt', 150_000]), REASONS.unread)
+  // Names that are properties of every object are no tools.
+  for (const command of ['constructor report.txt', 'cat report.txt | constructor', 'tostring report.txt', 'cat src/gap.ts | valueof']) {
+    assert.equal(judge(files, command, report, ['report.txt', 1]), REASONS.unread, command)
+  }
+  // More stages than are worked out.
+  assert.equal(judge(files, 'cat src/gap.ts' + ' | cat'.repeat(8), GAP, ['src/gap.ts', 1]), REASONS.unread)
+  assert.equal(judge(files, 'cat src/gap.ts' + ' | cat'.repeat(7), GAP, ['src/gap.ts', 1]), 'reviewed')
+})
+
+test('R1e round eighteen: repeated operands never build more than the output or the counting cap', () => {
+  const nolf = 'x'.repeat(1_000_000)
+  const files = { 'nolf.txt': nolf, 'k.txt': 'k\n'.repeat(1000), 'src/gap.ts': GAP }
+  // Files without a final newline run together; a line longer than the output is not built
+  // (before round nineteen the first one threw RangeError: Invalid string length).
+  assert.equal(judge(files, 'cat ' + 'nolf.txt '.repeat(540) + '| head -n 0', '', ['nolf.txt', 1]), REASONS.unread)
+  assert.equal(judge(files, 'cat nolf.txt nolf.txt src/gap.ts | tail -n +2', GAP.split('\n').slice(1).join('\n'), ['src/gap.ts', 2]), REASONS.unread)
+  // Within the output length the joined line is still worked out.
+  assert.equal(judge(files, 'cat nolf.txt src/gap.ts', nolf + GAP, ['src/gap.ts', 2]), 'reviewed')
+  // nl -bt counts no further than asked, and not at all past two million lines.
+  const first = '     1\tk\n'
+  assert.equal(judge(files, 'cat ' + 'k.txt '.repeat(2000) + '| nl -bt | head -n 1', first, ['k.txt', 1]), 'reviewed')
+  assert.equal(judge(files, 'cat ' + 'k.txt '.repeat(2001) + '| nl -bt | head -n 1', first, ['k.txt', 1]), REASONS.unread)
+  assert.equal(judge(files, 'cat ' + 'k.txt '.repeat(2001) + '| nl -ba | head -n 1', first, ['k.txt', 1]), 'reviewed')
 })
 
 test('R2 only well-formed commands completed before the final answer support it', async t => {
@@ -1157,13 +1397,14 @@ test('R2 only well-formed commands completed before the final answer support it'
 })
 
 test('R2 observation is capped, evidence is not, and both see the same commands', async t => {
-  const f = await setup(t, R_FILES)
+  // Round fifteen: big.txt is a file of the copy, so the command prints exactly this (it named a missing file `big`).
+  const f = await setup(t, { ...R_FILES, 'big.txt': 'x'.repeat(5000) + '\n' })
   const observed: CommandObservation[] = []
   const long = 'x'.repeat(5000) + '\n' + GAP
-  assert.equal(await outcome(f, stream(shell('c', 'cat big src/gap.ts', long), say('m', 'pass', [['src/gap.ts', 4]]), shell('d', 'ls', 'src\n')),
+  assert.equal(await outcome(f, stream(shell('c', 'cat big.txt src/gap.ts', long), say('m', 'pass', [['src/gap.ts', 4]]), shell('d', 'ls', 'src\n')),
     c => observed.push(c)), 'reviewed')
   assert.deepEqual(observed.map(c => [c.command, c.exitCode, c.status, c.output.length]),
-    [['cat big src/gap.ts', 0, 'completed', 4096], ['ls', 0, 'completed', 4]])
+    [['cat big.txt src/gap.ts', 0, 'completed', 4096], ['ls', 0, 'completed', 4]])
 })
 
 // Through the engine: the author changes src/a.ts, Codex reviews the snapshot, verifyReady checks it.
@@ -1221,6 +1462,36 @@ test('R1 R2 runtime: the seven counterexamples never reach ready, valid reads st
     assert.equal(state, 'needs_human', name)
     assert.equal(ready, false, name)
     assert.equal(calls, 1, name)
+  }
+  for (const [name, scenario] of Object.entries(accepted)) {
+    const { state, ready } = await viaRuntime(t, scenario)
+    assert.equal(state, 'ready', name)
+    assert.equal(ready, true, name)
+  }
+})
+
+test('R1 runtime round fourteen: the seven misreads never reach ready, real reads of the same files do', async t => {
+  const sh = await terminal(t, R_FILES)
+  const read = (command: string, cited: readonly [string, number], wrap = (c: string) => c) => {
+    const [output, code] = sh(command)
+    return stream(shell('c', wrap(command), output, code), say('m', 'pass', [cited]))
+  }
+  for (const [name, [command, cited]] of Object.entries(R14_REFUSED)) {
+    const { state, ready, calls } = await viaRuntime(t, read(command, cited))
+    assert.equal(state, 'needs_human', name)
+    assert.equal(ready, false, name)
+    assert.equal(calls, 1, name)
+  }
+  const accepted: Record<string, object> = {
+    'the first line of the numbered-looking text, verbatim': read('head -1 src/paths.txt', ['src/paths.txt', 1]),
+    'a TSV file read whole': read('cat src/zero.tsv', ['src/zero.tsv', 2]),
+    'a numbered full read': read('nl -ba src/gap.ts', ['src/gap.ts', 2], c => "/bin/zsh -lc '" + c + "'"),
+    'a file of one empty line': read('cat src/blank.txt', ['src/blank.txt', 1]),
+    'a file without a final newline': read('cat src/tail.ts', ['src/tail.ts', 2]),
+    'the same, numbered by an absolute program': read('/usr/bin/nl -ba src/tail.ts', ['src/tail.ts', 2]),
+    'the first two whole lines': read('head -n 2 src/r3.ts', ['src/r3.ts', 2], c => "bash -lc '" + c + "'"),
+    'grep -n': read('grep -n return src/r3.ts', ['src/r3.ts', 2]),
+    'whole content before an error': read('cat src/r3.ts gone.ts', ['src/r3.ts', 3]),
   }
   for (const [name, scenario] of Object.entries(accepted)) {
     const { state, ready } = await viaRuntime(t, scenario)

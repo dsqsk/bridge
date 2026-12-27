@@ -5,6 +5,7 @@ import { lstat, mkdir, mkdtemp, open, readFile, realpath, rm, writeFile } from '
 import { tmpdir } from 'node:os'
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { verifyManifest, type Manifest } from './artifacts.ts'
+import { Evidence, sourceOf, type Source } from './codex-evidence.ts'
 import { Unconfirmed, type Executor, type Work } from './core/executor.ts'
 import type { Cause, Result } from './core/review.ts'
 
@@ -25,10 +26,10 @@ import type { Cause, Result } from './core/review.ts'
 // Output is untrusted. An incomplete event stream, any tool use outside the allowed item
 // types, a malformed command item, any change to the copy, or evidence that does not name an
 // existing line of a manifest file, shown whole by a command completed before the final
-// answer, stops the run. Every failure becomes `blocked` with a
-// reason from a fixed vocabulary, never raw client output. The exception is a client process
-// that may still be running: then nothing is known to have ended, and the run throws
-// Unconfirmed so that the engine waits for the user.
+// answer (a read Bridge can reproduce from the copy, see codex-evidence.ts), stops the run.
+// Every failure becomes `blocked` with a reason from a fixed vocabulary, never raw client
+// output. The exception is a client process that may still be running: then nothing is known
+// to have ended, and the run throws Unconfirmed so that the engine waits for the user.
 
 export type BillingStatus =
   // The user confirmed, at checkedAt, that with this client version the plan cannot draw
@@ -266,7 +267,7 @@ export class CodexReviewer implements Executor {
 
       // The profile is the barrier; this compare is the fallback evidence of no writes.
       if (!(await verifyManifest(bundle, manifest)).ok) return blocked('write')
-      return interpret(run, lines, work.artifact.snapshot, options.observe)
+      return interpret(run, lines, work.artifact.snapshot, options.observe, [...new Set([bundle, await real(bundle)])])
     } finally {
       await rm(home, { recursive: true, force: true })
     }
@@ -408,9 +409,9 @@ async function exists(path: string) {
 }
 
 // Copies each manifest file from the workspace without following links, checking content
-// against the manifest digest. Returns the lines of every staged file, or undefined on any mismatch.
-async function stage(workspace: string, bundle: string, manifest: Manifest): Promise<Map<string, readonly string[]> | undefined> {
-  const lines = new Map<string, readonly string[]>()
+// against the manifest digest. Returns the text of every staged file, or undefined on any mismatch.
+async function stage(workspace: string, bundle: string, manifest: Manifest): Promise<Map<string, string> | undefined> {
+  const lines = new Map<string, string>()
   for (const file of manifest.files) {
     const parts = file.path.split('/')
     if (parts.some(part => part === '' || part === '.' || part === '..')) return undefined
@@ -427,19 +428,11 @@ async function stage(workspace: string, bundle: string, manifest: Manifest): Pro
       return undefined
     }
     if (bytes.length !== file.size || createHash('sha256').update(bytes).digest('hex') !== file.sha256) return undefined
-    lines.set(file.path, linesOf(bytes))
+    lines.set(file.path, bytes.toString('utf8'))
     const target = join(bundle, ...parts)
     await mkdir(dirname(target), { recursive: true, mode: 0o700 })
     await writeFile(target, bytes, { flag: 'wx', mode: 0o400 })
   }
-  return lines
-}
-
-// Lines an editor would show: a trailing newline does not open a new line.
-function linesOf(bytes: Buffer): readonly string[] {
-  const lines = bytes.toString('utf8').split('\n')
-  // What follows the last newline is a line only if there is something.
-  if (lines.at(-1) === '') lines.pop()
   return lines
 }
 
@@ -463,6 +456,7 @@ export function prompt(work: Work, manifest: Manifest): string | undefined {
     'Read the files with commands before you judge. The current directory is readable.',
     'Cite only lines that one of your commands has shown; any other answer is rejected.',
     'Show each file with its own command, for example nl -ba FILE, before your final answer.',
+    'Only output of cat, nl, sed -n, head, tail or grep -n naming a listed file counts; listings do not.',
     'Never report a command you did not run or output you did not see.',
     '',
     'Goal: ' + work.goal,
@@ -609,8 +603,10 @@ const EVENTS = new Set([
 // and exactly one turn.completed as the last event. A truncated stream, an event of unknown
 // type, or any agent message without text blocks the review. The last agent message is
 // the answer and must itself be valid.
-export function interpret(run: Run, lines: ReadonlyMap<string, readonly string[]>, snapshot: string,
-  observe?: (command: CommandObservation) => void): Result {
+// files: the staged text of each reviewed file (lines without their newline are taken as each
+// ending with one). roots: absolute paths of the private copy, for commands that name files by them.
+export function interpret(run: Run, files: ReadonlyMap<string, string | readonly string[]>, snapshot: string,
+  observe?: (command: CommandObservation) => void, roots: readonly string[] = []): Result {
   if (run.overflow) return blocked('output')
   const events: Record<string, unknown>[] = []
   const raw = run.stdout.split('\n')
@@ -683,9 +679,9 @@ export function interpret(run: Run, lines: ReadonlyMap<string, readonly string[]
   }
   if (message === undefined || message.length > LIMITS.messageChars) return blocked('output')
   // Only what was shown before the final answer can support it.
-  const outputs = commands.slice(0, answeredAfter)
-    .filter(command => EVIDENCE_STATUS.has(command.status) && !unfinished.has(command)).map(command => command.output)
-  return review(message, lines, outputs, snapshot)
+  const shown = commands.slice(0, answeredAfter).filter(command => EVIDENCE_STATUS.has(command.status) && !unfinished.has(command))
+  const sources = new Map([...files].map(([path, content]) => [path, sourceOf(content)] as const))
+  return review(message, sources, new Evidence(shown, sources, roots), snapshot)
 }
 
 // Statuses Codex gives a finished command. A declined command shows nothing.
@@ -704,7 +700,7 @@ function commandOf(item: Record<string, unknown>): CommandObservation | undefine
   return { command, exitCode: typeof code === 'number' ? code : null, status, output }
 }
 
-function review(message: string, lines: ReadonlyMap<string, readonly string[]>, outputs: readonly string[], snapshot: string): Result {
+function review(message: string, files: ReadonlyMap<string, Source>, evidence: Evidence, snapshot: string): Result {
   let answer: Record<string, unknown>
   try {
     answer = object(JSON.parse(message))
@@ -718,8 +714,7 @@ function review(message: string, lines: ReadonlyMap<string, readonly string[]>, 
   if (verdict !== 'pass' && verdict !== 'revise' && verdict !== 'dispute') return blocked('output')
   if (!Array.isArray(findings) || !findings.length || findings.length > LIMITS.findings) return blocked('output')
 
-  const evidence: string[] = []
-  const shown = new Shown(outputs)
+  const cited: string[] = []
   for (const entry of findings) {
     let finding: Record<string, unknown>
     try {
@@ -731,15 +726,15 @@ function review(message: string, lines: ReadonlyMap<string, readonly string[]>, 
     if (Object.keys(finding).length !== 3 || typeof path !== 'string' || typeof note !== 'string' ||
       typeof line !== 'number' || !Number.isSafeInteger(line) || line < 1) return blocked('output')
     const clean = path.replace(/^\.\//, '')
-    const content = lines.get(clean)
+    const content = files.get(clean)
     // The cited line must exist in the reviewed copy of that file.
-    if (content === undefined || line > content.length) return blocked('evidence')
-    if (!shown.has(content, line - 1)) return blocked('unread')
+    if (content === undefined || line > content.lines.length) return blocked('evidence')
+    if (!evidence.has(clean, line - 1)) return blocked('unread')
     const text = note.replace(/\s+/g, ' ').trim().slice(0, LIMITS.noteChars)
     if (!text) return blocked('output')
-    evidence.push(clean + '#L' + line + ' ' + text)
+    cited.push(clean + '#L' + line + ' ' + text)
   }
-  return Object.freeze({ kind: 'reviewed', snapshot, verdict, evidence: Object.freeze(evidence) })
+  return Object.freeze({ kind: 'reviewed', snapshot, verdict, evidence: Object.freeze(cited) })
 }
 
 // Client error formats for quota and auth are not verified against a real run yet: matching
@@ -754,105 +749,6 @@ function errorText(event: Record<string, unknown>) {
   const nested = event['error']
   const parts = [event['message'], typeof nested === 'object' && nested !== null ? (nested as Record<string, unknown>)['message'] : nested]
   return parts.filter(part => typeof part === 'string').join(' ')
-}
-
-// One line of command output: as printed, and split into number and text if it has the
-// prefix of `nl -ba` or `cat -n` (right-aligned number, a tab).
-interface View {
-  readonly raw: string
-  readonly number?: number
-  readonly text?: string
-}
-
-const NUMBERED = /^ *(\d+)\t/
-// A line this long rarely repeats across files; shorter ones (a bracket, a blank line) say
-// nothing about which file or which place was shown.
-const telling = (text: string) => text.trim().length >= 8
-
-// Whether commands printed a cited line. The answer alone proves nothing: a real review gave a
-// verdict without a single reported read of the files. How the command was written does not
-// matter, only that an output line is that whole line: a longer line, a file name or an error
-// message containing it is not. A numbered line must carry the cited number. A short line
-// must come with the nearest telling line of the same file above or below it, in sequence in
-// the same output; a file without any telling line must have been printed whole.
-// The outputs are indexed once; a query costs the gap to its telling line per place where that
-// line was shown, never a pass over all outputs. This catches answers without reading, not a
-// client that forges output.
-class Shown {
-  readonly #outputs: (readonly View[])[] = []
-  // Line as printed, and number + tab + text of numbered lines, to [output, line] places.
-  readonly #raw = new Map<string, Array<readonly [number, number]>>()
-  readonly #numbered = new Map<string, Array<readonly [number, number]>>()
-  // Outputs that are a file entirely, printed as is or numbered from 1.
-  readonly #whole = new Set<string>()
-  readonly #anchors = new WeakMap<readonly string[], { readonly above: Int32Array, readonly below: Int32Array }>()
-
-  constructor(outputs: readonly string[]) {
-    for (const output of outputs) {
-      const k = this.#outputs.length
-      const lines = output.split('\n')
-      if (lines.at(-1) === '') lines.pop()
-      // No line shown: it must not stand for a file of one empty line, whose lines join to '' too.
-      if (!lines.length) continue
-      const views = lines.map((raw, j): View => {
-        add(this.#raw, raw, [k, j])
-        const match = NUMBERED.exec(raw)
-        if (!match) return { raw }
-        const number = Number(match[1])
-        const text = raw.slice(match[0].length)
-        add(this.#numbered, number + '\t' + text, [k, j])
-        return { raw, number, text }
-      })
-      this.#outputs.push(views)
-      this.#whole.add(lines.join('\n'))
-      if (views.length && views.every((view, j) => view.number === j + 1)) this.#whole.add(views.map(view => view.text).join('\n'))
-    }
-  }
-
-  // Whether line i (from 0) of a file with these lines was shown.
-  has(content: readonly string[], i: number): boolean {
-    if (telling(content[i]!)) return this.#from(content, i, i)
-    const { above, below } = this.#anchorsOf(content)
-    if (above[i]! < 0 && below[i]! < 0) return this.#whole.has(content.join('\n'))
-    return (above[i]! >= 0 && this.#from(content, above[i]!, i)) || (below[i]! >= 0 && this.#from(content, below[i]!, i))
-  }
-
-  // Whether some output shows lines anchor..i of the file in sequence, from where it shows the anchor.
-  #from(content: readonly string[], anchor: number, i: number): boolean {
-    const step = i >= anchor ? 1 : -1
-    const follows = (view: View | undefined, at: number, numbered: boolean) => view !== undefined &&
-      (numbered ? view.number === at + 1 && view.text === content[at] : view.raw === content[at])
-    for (const numbered of [false, true]) {
-      const key = numbered ? (anchor + 1) + '\t' + content[anchor] : content[anchor]!
-      for (const [k, j] of (numbered ? this.#numbered : this.#raw).get(key) ?? []) {
-        const views = this.#outputs[k]!
-        let at = anchor
-        while (at !== i && follows(views[j + at + step - anchor], at + step, numbered)) at += step
-        if (at === i) return true
-      }
-    }
-    return false
-  }
-
-  // For each line, the nearest telling line above and below it, or -1. Once per file.
-  #anchorsOf(content: readonly string[]) {
-    let found = this.#anchors.get(content)
-    if (!found) {
-      const above = new Int32Array(content.length)
-      const below = new Int32Array(content.length)
-      for (let i = 0, last = -1; i < content.length; i++) above[i] = last = telling(content[i]!) ? i : last
-      for (let i = content.length - 1, next = -1; i >= 0; i--) below[i] = next = telling(content[i]!) ? i : next
-      found = { above, below }
-      this.#anchors.set(content, found)
-    }
-    return found
-  }
-}
-
-function add<K, V>(map: Map<K, V[]>, key: K, value: V) {
-  const list = map.get(key)
-  if (list) list.push(value)
-  else map.set(key, [value])
 }
 
 function object(value: unknown): Record<string, unknown> {
