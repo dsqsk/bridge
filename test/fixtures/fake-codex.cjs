@@ -132,7 +132,12 @@ function exec() {
       answer(JSON.stringify(scenario.answer), [{ id: 'i9', type: scenario.item }])
       break
     case 'events':
-      for (const event of scenario.events) emit(event)
+      // `{cwd}` in a command stands for the private copy, whose path only the client knows.
+      for (const event of scenario.events) {
+        const item = event.item
+        emit(item && typeof item.command === 'string' && item.command.includes('{cwd}')
+          ? { ...event, item: { ...item, command: item.command.split('{cwd}').join(process.cwd()) } } : event)
+      }
       break
     case 'linger':
     case 'escape': {
