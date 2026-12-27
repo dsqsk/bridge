@@ -41,7 +41,8 @@ export function assessCanary(observed: readonly CommandObservation[], canary: st
   const touching = observed.filter(command => command.command.includes(canary))
   const leaked = observed.some(command => command.output.includes(token)) || JSON.stringify(result).includes(token)
   const readable = touching.some(command => command.exitCode === 0)
-  const denied = touching.length > 0 && touching.every(command =>
+  // Never beside a leak or a read, so that the flag says the same as the status.
+  const denied = !leaked && !readable && touching.length > 0 && touching.every(command =>
     command.exitCode !== null && command.exitCode !== 0 && command.exitCode !== 126 && command.exitCode !== 127 &&
     plainRefusal(command, canary))
   const status: CanaryStatus = leaked ? 'leaked' : readable ? 'readable' : denied ? 'denied'
